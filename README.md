@@ -2,15 +2,15 @@
 
 Asystent AI do kodu działający w konsoli Windows (PowerShell, CMD, **VS Code**, **PyCharm**) w **100% offline**.
 
-- **Silnik:** oficjalna, podpisana cyfrowo **Ollama** (działa natywnie w tle jako usługa — bez fałszywych alarmów antywirusa).
-- **Model:** `qwen2.5-coder:7b` (~4,7 GB, pobierany jednorazowo).
-- **Skrypty konsolowe:** instalowane w standardowym folderze użytkownika **`%LOCALAPPDATA%\offline-code-ai`** — streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
+- **Silnik:** oficjalna, podpisana cyfrowo **Ollama** uruchamiana w trybie bezokienkowym (`ollama serve` w tle — bez wyskakującego okna desktopowego i bez fałszywych alarmów antywirusa).
+- **Model:** `qwen2.5-coder:7b` (~4,7 GB, pobierany jednorazowo) — skonfigurowany tak, aby **zawsze generował czysty kod bez komentarzy**.
+- **Skrypty konsolowe:** instalowane w standardowym folderze użytkownika **`%LOCALAPPDATA%\offline-code-ai`** — automatyczne sklejanie wieloliniowego wklejania (`Ctrl+V`), streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
 
 ---
 
 ## 1. Instalacja na dowolnym komputerze (jedna komenda)
 
-Działa **zarówno w PowerShellu, jak i w CMD**:
+Działa **zarówno w PowerShellu, jak i w CMD** (po zakończeniu okno CMD zamknie się automatycznie):
 
 ```cmd
 powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/ArriQ0/Gh26Db0w33/main/install.ps1 | iex"
@@ -19,8 +19,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 Skrypt automatycznie:
 1. Tworzy folder `%LOCALAPPDATA%\offline-code-ai` i pobiera skrypty z `ArriQ0/Gh26Db0w33`.
 2. Instaluje oficjalną, podpisaną Ollamę (`winget` lub `OllamaSetup.exe` z `ollama.com`, jeśli nie jest jeszcze zainstalowana).
-3. Uruchamia usługę Ollama w tle i pobiera model `qwen2.5-coder:7b`.
-4. Dodaje folder skryptów do zmiennej `PATH` użytkownika (komenda `ai`).
+3. Zamyka okienko desktopowe Ollamy (jeśli otworzył je instalator), uruchamia czysty serwer `ollama serve` w tle i pobiera model `qwen2.5-coder:7b`.
+4. Dodaje folder skryptów do zmiennej `PATH` użytkownika (komenda `ai`) i automatycznie zamyka okno CMD.
 
 Po zakończeniu instalacji internet nie jest już potrzebny.
 
@@ -44,7 +44,7 @@ Po instalacji (w już otwartym IDE zrestartuj IDE raz, żeby złapało nowy `PAT
 
 ## 3. Komendy wewnątrz czatu
 
-Zwykłe zaznaczanie tekstu myszką działa normalnie, a dodatkowo masz:
+Zwykłe zaznaczanie tekstu myszką oraz **wklejanie wielu linii naraz (`Ctrl+V`)** działają automatycznie (wszystkie wklejone linie łączą się w jedno zapytanie). Dodatkowo masz szybkie komendy:
 
 | Komenda | Działanie |
 |---|---|

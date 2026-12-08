@@ -24,7 +24,7 @@ $BaseDir    = $PSScriptRoot
 $ConfigPath = Join-Path $BaseDir "config.json"
 
 # --- Konfiguracja domyslna ---
-$DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). Dawaj poprawne, dzialajace i zwiezle rozwiazania bez lania wody. Kazdy fragment kodu umieszczaj w poprawnych blokach Markdown (```jezyk ... ```).'
+$DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). ZASADA OBOWIAZKOWA: NIGDY nie pisz zadnych komentarzy w kodzie - zadnych #, //, /* */, <!-- -->, docstringow ani wyjasnien wewnatrz kodu. Zawsze generuj wylacznie czysty, poprawny, dzialajacy kod bez ani jednego komentarza. Kazdy fragment kodu umieszczaj w poprawnym bloku Markdown (```jezyk ... ```). Odpowiadaj krotko i konkretnie.'
 
 $Cfg = [ordered]@{
     model         = "qwen2.5-coder:7b"
@@ -110,15 +110,8 @@ function Ensure-OllamaRunning {
         throw "Nie znaleziono oficjalnej aplikacji Ollama. Uruchom najpierw install.ps1."
     }
 
-    Write-Host "[i] Uruchamiam oficjalna usluge Ollama w tle..." -ForegroundColor DarkGray
-    $ollamaDir = Split-Path -Parent $ollamaExe
-    $ollamaApp = Join-Path $ollamaDir "ollama app.exe"
-
-    if (Test-Path -LiteralPath $ollamaApp) {
-        Start-Process -FilePath $ollamaApp
-    } else {
-        Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Minimized
-    }
+    Write-Host "[i] Uruchamiam oficjalny serwer Ollama w tle..." -ForegroundColor DarkGray
+    Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
 
     $deadline = (Get-Date).AddSeconds(35)
     while ((Get-Date) -lt $deadline) {
@@ -507,6 +500,39 @@ function Invoke-OllamaChatStream {
     return $fullReply.ToString()
 }
 
+function Read-UserPrompt {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $first = Read-Host
+    if ($null -eq $first) { return $null }
+    $lines.Add($first)
+
+    if (-not [Console]::IsInputRedirected) {
+        try {
+            while ($true) {
+                $gotMore = $false
+                for ($i = 0; $i -lt 8; $i++) {
+                    if ([Console]::KeyAvailable) {
+                        $gotMore = $true
+                        break
+                    }
+                    Start-Sleep -Milliseconds 15
+                }
+                if (-not $gotMore) {
+                    break
+                }
+                $next = Read-Host
+                if ($null -eq $next) { break }
+                $lines.Add($next)
+            }
+        } catch {}
+    }
+
+    if ($lines.Count -gt 1) {
+        Write-Host "[i] Polaczono $($lines.Count) wklejonych linii w jedno zapytanie." -ForegroundColor DarkGray
+    }
+    return ($lines -join "`n")
+}
+
 function Show-Help {
     Write-Host ""
     Write-Host "Dostepne komendy:" -ForegroundColor Cyan
@@ -572,7 +598,7 @@ $stopOnExit = $false
 
 while ($true) {
     Write-Host "Ty> " -NoNewline -ForegroundColor Green
-    $userInput = Read-Host
+    $userInput = Read-UserPrompt
 
     if ($null -eq $userInput) { break }
     $trimmed = $userInput.Trim()

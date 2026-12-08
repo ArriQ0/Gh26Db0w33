@@ -19,7 +19,7 @@ if ($env:AI_REPO -and $env:AI_REPO -match "^([^/]+)/([^/]+)$") {
 if ($env:AI_BRANCH) {
     $RepoBranch = $env:AI_BRANCH
 }
-$ForceConfig = ($env:AI_FORCE -eq "1")
+$KeepConfig = ($env:AI_KEEP_CONFIG -eq "1")
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -115,7 +115,7 @@ if ($IsLocalSource) {
             $src = Join-Path $PSScriptRoot $file
             $dst = Join-Path $TargetDir $file
             if (Test-Path -LiteralPath $src) {
-                if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and (-not $ForceConfig)) {
+                if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and $KeepConfig) {
                     Write-Ok "Zachowano istniejacy plik: $file"
                 } else {
                     Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -128,7 +128,7 @@ if ($IsLocalSource) {
     $RawBase = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$RepoBranch"
     foreach ($file in $AppFiles) {
         $dst = Join-Path $TargetDir $file
-        if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and (-not $ForceConfig)) {
+        if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and $KeepConfig) {
             Write-Ok "Zachowano istniejacy plik: $file"
             continue
         }
@@ -178,28 +178,28 @@ if ($OllamaExe) {
     }
 }
 
-# 4. Uruchomienie uslugi Ollama w tle
-Write-Step "Uruchamianie uslugi Ollama w tle..."
+# 4. Zamkniecie okienka GUI Ollamy (jesli otworzyl je instalator) i start czystego serwera w tle
+Write-Step "Uruchamianie czystego serwera Ollama w tle (bez okienka)..."
+$guiProcs = Get-Process -Name "ollama app" -ErrorAction SilentlyContinue
+if ($guiProcs) {
+    $guiProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+}
+
 if (-not (Test-OllamaApi)) {
-    $ollamaDir = Split-Path -Parent $OllamaExe
-    $ollamaApp = Join-Path $ollamaDir "ollama app.exe"
-    if (Test-Path -LiteralPath $ollamaApp) {
-        Start-Process -FilePath $ollamaApp
-    } else {
-        Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Minimized
-    }
+    Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden
 
     $deadline = (Get-Date).AddSeconds(45)
     while ((Get-Date) -lt $deadline) {
         if (Test-OllamaApi) { break }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 400
     }
 }
 
 if (-not (Test-OllamaApi)) {
-    throw "Usluga Ollama nie odpowiada na $OllamaHost. Uruchom aplikacje Ollama z menu Start i odpal instalator ponownie."
+    throw "Serwer Ollama nie odpowiada na $OllamaHost. Uruchom 'ollama serve' i sprobuj ponownie."
 }
-Write-Ok "Usluga Ollama dziala w tle ($OllamaHost)."
+Write-Ok "Serwer Ollama dziala cicho w tle ($OllamaHost)."
 
 # 5. Pobranie modelu 7B (Qwen2.5-Coder-7B)
 Write-Step "Pobieranie modelu $ModelName (~4.7 GB, jednorazowo)..."
@@ -244,3 +244,19 @@ Write-Host "    ai -Status          - sprawdza czy model jest zaladowany w RAM/V
 Write-Host "    ai -Stop            - wyladowuje model z pamieci RAM/VRAM" -ForegroundColor Yellow
 Write-Host "  (W juz otwartym VS Code/PyCharm uruchom ponownie IDE lub otworz nowy terminal)" -ForegroundColor DarkGray
 Write-Host "==========================================================" -ForegroundColor Green
+
+# 7. Automatyczne zamkniecie okna CMD po zakonczeniu instalacji
+if ($env:AI_NO_CLOSE -ne "1") {
+    Write-Host "Zamykam okno instalatora za 2 sekundy..." -ForegroundColor DarkGray
+    Start-Sleep -Seconds 2
+    try {
+        $me = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $PID" -ErrorAction SilentlyContinue
+        if ($me -and $me.ParentProcessId) {
+            $parent = Get-Process -Id ([int]$me.ParentProcessId) -ErrorAction SilentlyContinue
+            if ($parent -and $parent.ProcessName -ieq "cmd") {
+                Stop-Process -Id $parent.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+    exit 0
+}
