@@ -1,20 +1,17 @@
 # ==============================================================================
-# Offline Code AI (Qwen2.5-Coder-7B) - One-Command Windows Installer
+# Offline Code AI (Qwen2.5-Coder-7B + oficjalna podpisana Ollama) - Instalator
 # ==============================================================================
-# Przed wrzuceniem na GitHub wpisz ponizej swoj login i nazwe repozytorium:
 $RepoOwner  = "ArriQ0"
 $RepoName   = "Gh26Db0w33"
 $RepoBranch = "main"
 
-# Domyslny folder docelowy (mozna nadpisac zmienna srodowiskowa $env:AI_TARGET_DIR)
-$TargetDir  = if ($env:AI_TARGET_DIR) { $env:AI_TARGET_DIR } else { "C:\ProgramData\WindowsWidgets" }
+# Standardowy folder uzytkownika (%LOCALAPPDATA%\offline-code-ai)
+# Mozna nadpisac zmienna srodowiskowa $env:AI_TARGET_DIR
+$TargetDir  = if ($env:AI_TARGET_DIR) { $env:AI_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "offline-code-ai" }
 
-# Konfiguracja modelu 7B (Qwen2.5-Coder-7B-Instruct Q4_K_M, ~4.68 GB)
-$ModelFile     = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
-$ModelUrl      = "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/$ModelFile"
-$MinModelBytes = 4500000000  # ~4.5 GB (rzeczywisty rozmiar: 4,683,073,536 B)
+$ModelName  = "qwen2.5-coder:7b"
+$OllamaHost = "http://127.0.0.1:11434"
 
-# Opcjonalne nadpisanie repozytorium np.: $env:AI_REPO="user/repo"
 if ($env:AI_REPO -and $env:AI_REPO -match "^([^/]+)/([^/]+)$") {
     $RepoOwner = $Matches[1]
     $RepoName  = $Matches[2]
@@ -22,8 +19,7 @@ if ($env:AI_REPO -and $env:AI_REPO -match "^([^/]+)/([^/]+)$") {
 if ($env:AI_BRANCH) {
     $RepoBranch = $env:AI_BRANCH
 }
-
-$ForceDownload = ($env:AI_FORCE -eq "1")
+$ForceConfig = ($env:AI_FORCE -eq "1")
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -43,18 +39,12 @@ function Write-Warn($msg) {
 function Download-File {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
-        [Parameter(Mandatory = $true)][string]$OutFile,
-        [switch]$Resume
+        [Parameter(Mandatory = $true)][string]$OutFile
     )
 
     $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curlCmd) {
-        $curlArgs = @("-L", "--fail", "--retry", "5", "--retry-delay", "3", "--progress-bar")
-        if ($Resume) {
-            $curlArgs += @("-C", "-")
-        }
-        $curlArgs += @("-o", $OutFile, $Url)
-        & $curlCmd.Source @curlArgs
+        & $curlCmd.Source -L --fail --retry 5 --retry-delay 3 --progress-bar -o $OutFile $Url
         if ($LASTEXITCODE -ne 0) {
             throw "Pobieranie nie powiodlo sie (curl kod wyjscia: $LASTEXITCODE) dla URL: $Url"
         }
@@ -69,36 +59,48 @@ function Download-File {
     }
 }
 
-Write-Host "==========================================================" -ForegroundColor DarkCyan
-Write-Host "  Offline Code AI (Qwen2.5-Coder-7B) - Instalator" -ForegroundColor White
-Write-Host "  Folder docelowy: $TargetDir" -ForegroundColor Gray
-Write-Host "==========================================================" -ForegroundColor DarkCyan
+function Find-OllamaExe {
+    $cmd = Get-Command "ollama.exe" -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"),
+        (Join-Path $env:ProgramFiles "Ollama\ollama.exe")
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) {
+            return $c
+        }
+    }
+    return $null
+}
 
-# 1. Tworzenie folderu docelowego i podfolderow
-Write-Step "Przygotowanie folderu docelowego..."
-$BinDir    = Join-Path $TargetDir "bin"
-$ModelsDir = Join-Path $TargetDir "models"
-
-foreach ($dir in @($TargetDir, $BinDir, $ModelsDir)) {
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        Write-Ok "Utworzono folder: $dir"
-    } else {
-        Write-Ok "Folder istnieje: $dir"
+function Test-OllamaApi {
+    try {
+        $r = Invoke-WebRequest -Uri "$OllamaHost/api/version" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+        return ($r.StatusCode -eq 200)
+    } catch {
+        return $false
     }
 }
 
-# Test uprawnien zapisu
-$writeTestFile = Join-Path $TargetDir ".write_test"
-try {
-    [System.IO.File]::WriteAllText($writeTestFile, "ok")
-    Remove-Item -LiteralPath $writeTestFile -Force
-} catch {
-    throw "Brak uprawnien do zapisu w folderze '$TargetDir'. Uruchom PowerShell jako Administrator lub zmien folder przez `$env:AI_TARGET_DIR."
+Write-Host "==========================================================" -ForegroundColor DarkCyan
+Write-Host "  Offline Code AI ($ModelName + Ollama) - Instalator" -ForegroundColor White
+Write-Host "  Folder skryptow: $TargetDir" -ForegroundColor Gray
+Write-Host "==========================================================" -ForegroundColor DarkCyan
+
+# 1. Tworzenie standardowego folderu aplikacji uzytkownika
+Write-Step "Przygotowanie folderu docelowego..."
+if (-not (Test-Path -LiteralPath $TargetDir)) {
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    Write-Ok "Utworzono folder: $TargetDir"
+} else {
+    Write-Ok "Folder istnieje: $TargetDir"
 }
 
-# 2. Kopiowanie lub pobieranie plikow aplikacji z repozytorium
-Write-Step "Instalacja skryptow aplikacji..."
+# 2. Instalacja skryptow aplikacji z repozytorium
+Write-Step "Instalacja skryptow konsolowych..."
 $AppFiles = @("chat.ps1", "ai.bat", "run.bat", "start-bg.bat", "stop.bat", "config.json")
 $IsLocalSource = (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) -and (Test-Path (Join-Path $PSScriptRoot "chat.ps1"))
 
@@ -113,7 +115,7 @@ if ($IsLocalSource) {
             $src = Join-Path $PSScriptRoot $file
             $dst = Join-Path $TargetDir $file
             if (Test-Path -LiteralPath $src) {
-                if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and (-not $ForceDownload)) {
+                if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and (-not $ForceConfig)) {
                     Write-Ok "Zachowano istniejacy plik: $file"
                 } else {
                     Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -123,14 +125,10 @@ if ($IsLocalSource) {
         }
     }
 } else {
-    if (($RepoOwner -eq "TWOJ_LOGIN_GITHUB") -or ($RepoName -eq "TWOJE_REPO")) {
-        throw "Uzupelnij zmienne `$RepoOwner i `$RepoName na gorze pliku install.ps1 (albo ustaw `$env:AI_REPO='login/repo') przed uruchomieniem z GitHuba."
-    }
-
     $RawBase = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$RepoBranch"
     foreach ($file in $AppFiles) {
         $dst = Join-Path $TargetDir $file
-        if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and (-not $ForceDownload)) {
+        if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and (-not $ForceConfig)) {
             Write-Ok "Zachowano istniejacy plik: $file"
             continue
         }
@@ -141,165 +139,108 @@ if ($IsLocalSource) {
     }
 }
 
-# 3. Pobieranie przenosnego silnika llama.cpp (llama-server.exe)
-Write-Step "Sprawdzanie silnika llama.cpp (llama-server.exe)..."
-$ServerExe = Join-Path $BinDir "llama-server.exe"
+# 3. Instalacja oficjalnej, podpisanej cyfrowo Ollamy
+Write-Step "Sprawdzanie oficjalnego silnika Ollama..."
+$OllamaExe = Find-OllamaExe
 
-if ((Test-Path -LiteralPath $ServerExe) -and (-not $ForceDownload)) {
-    Write-Ok "Silnik llama-server.exe juz jest zainstalowany."
+if ($OllamaExe) {
+    Write-Ok "Ollama jest juz zainstalowana: $OllamaExe"
 } else {
-    $Backend = "cpu"
-    if ($env:AI_BACKEND -in @("cpu", "vulkan")) {
-        $Backend = $env:AI_BACKEND
-    } elseif (Test-Path -LiteralPath (Join-Path $env:WINDIR "System32\vulkan-1.dll")) {
-        $Backend = "vulkan"
-    }
-    Write-Host "    Wybrany backend: $Backend" -ForegroundColor Gray
-
-    $Headers = @{ "User-Agent" = "offline-code-ai-installer" }
-    $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15" -Headers $Headers
-    $AssetPattern = "^llama-.*-bin-win-$Backend-x64\.zip$"
-    $SelectedAsset = $null
-    $SelectedTag = $null
-
-    foreach ($rel in $Releases) {
-        $match = $rel.assets | Where-Object { $_.name -match $AssetPattern } | Select-Object -First 1
-        if ($match) {
-            $SelectedAsset = $match
-            $SelectedTag = $rel.tag_name
-            break
-        }
-    }
-
-    if (-not $SelectedAsset -and $Backend -eq "vulkan") {
-        Write-Warn "Nie znaleziono paczki Vulkan, probuje wersji CPU..."
-        $Backend = "cpu"
-        $AssetPattern = "^llama-.*-bin-win-cpu-x64\.zip$"
-        foreach ($rel in $Releases) {
-            $match = $rel.assets | Where-Object { $_.name -match $AssetPattern } | Select-Object -First 1
-            if ($match) {
-                $SelectedAsset = $match
-                $SelectedTag = $rel.tag_name
-                break
+    $installedViaWinget = $false
+    $wingetCmd = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+    if ($wingetCmd) {
+        Write-Host "    Instaluje oficjalna Ollame przez winget (Ollama.Ollama)..." -ForegroundColor Gray
+        & $wingetCmd.Source install --id Ollama.Ollama -e --accept-package-agreements --accept-source-agreements --silent
+        if ($LASTEXITCODE -eq 0) {
+            $OllamaExe = Find-OllamaExe
+            if ($OllamaExe) {
+                $installedViaWinget = $true
+                Write-Ok "Zainstalowano oficjalna Ollame przez winget."
             }
         }
     }
 
-    if (-not $SelectedAsset) {
-        throw "Nie znaleziono paczki Windows dla llama.cpp na GitHub Releases."
-    }
-
-    $sizeMB = [math]::Round($SelectedAsset.size / 1MB, 1)
-    Write-Host "    Pobieram llama.cpp $SelectedTag ($($SelectedAsset.name), $sizeMB MB)..." -ForegroundColor Gray
-    $ZipPath = Join-Path $TargetDir "llama_tmp.zip"
-    Download-File -Url $SelectedAsset.browser_download_url -OutFile $ZipPath
-
-    Write-Host "    Rozpakowywanie do $BinDir ..." -ForegroundColor Gray
-    Get-ChildItem -LiteralPath $BinDir -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $BinDir -Force
-    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
-
-    # Jesli archiwum utworzylo podfolder, przenies pliki bezposrednio do bin\
-    if (-not (Test-Path -LiteralPath $ServerExe)) {
-        $foundExe = Get-ChildItem -LiteralPath $BinDir -Filter "llama-server.exe" -Recurse | Select-Object -First 1
-        if ($foundExe) {
-            $nestedDir = $foundExe.Directory.FullName
-            Get-ChildItem -LiteralPath $nestedDir -Force | Move-Item -Destination $BinDir -Force
-            Remove-Item -LiteralPath $nestedDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $installedViaWinget) {
+        Write-Host "    Pobieram oficjalny instalator OllamaSetup.exe z ollama.com..." -ForegroundColor Gray
+        $setupPath = Join-Path $env:TEMP "OllamaSetup.exe"
+        Download-File -Url "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath
+        Write-Host "    Uruchamiam instalator Ollama (moze to chwile potrwac)..." -ForegroundColor Gray
+        $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" -Wait -PassThru
+        Remove-Item -LiteralPath $setupPath -Force -ErrorAction SilentlyContinue
+        if ($proc.ExitCode -ne 0) {
+            throw "Instalator OllamaSetup.exe zakonczyl sie bledem (kod: $($proc.ExitCode))."
         }
+        $OllamaExe = Find-OllamaExe
+        if (-not $OllamaExe) {
+            throw "Nie znaleziono ollama.exe po instalacji. Uruchom ponownie terminal i sprobuj jeszcze raz."
+        }
+        Write-Ok "Zainstalowano oficjalna Ollame: $OllamaExe"
     }
-
-    if (-not (Test-Path -LiteralPath $ServerExe)) {
-        throw "Po rozpakowaniu nie znaleziono llama-server.exe w $BinDir."
-    }
-    Write-Ok "Zainstalowano llama.cpp $SelectedTag ($Backend)."
 }
 
-# 4. Pobieranie modelu 7B (Qwen2.5-Coder-7B-Instruct Q4_K_M)
-Write-Step "Sprawdzanie modelu 7B ($ModelFile)..."
-$ModelPath = Join-Path $ModelsDir $ModelFile
-$PartPath  = "$ModelPath.part"
-
-$needModel = $true
-if ((Test-Path -LiteralPath $ModelPath) -and (-not $ForceDownload)) {
-    $existingSize = (Get-Item -LiteralPath $ModelPath).Length
-    if ($existingSize -ge $MinModelBytes) {
-        $gb = [math]::Round($existingSize / 1GB, 2)
-        Write-Ok "Model juz pobrany ($gb GB): $ModelPath"
-        $needModel = $false
+# 4. Uruchomienie uslugi Ollama w tle
+Write-Step "Uruchamianie uslugi Ollama w tle..."
+if (-not (Test-OllamaApi)) {
+    $ollamaDir = Split-Path -Parent $OllamaExe
+    $ollamaApp = Join-Path $ollamaDir "ollama app.exe"
+    if (Test-Path -LiteralPath $ollamaApp) {
+        Start-Process -FilePath $ollamaApp
     } else {
-        Write-Warn "Istniejacy plik modelu jest niekompletny ($([math]::Round($existingSize / 1MB, 1)) MB). Pobieram ponownie..."
-        Remove-Item -LiteralPath $ModelPath -Force
+        Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Minimized
+    }
+
+    $deadline = (Get-Date).AddSeconds(45)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-OllamaApi) { break }
+        Start-Sleep -Milliseconds 500
     }
 }
 
-if ($needModel) {
-    # Sprawdzenie wolnego miejsca na dysku
-    $driveLetter = ([System.IO.Path]::GetPathRoot($TargetDir)).Substring(0, 1)
-    $driveInfo = Get-PSDrive -Name $driveLetter -ErrorAction SilentlyContinue
-    if ($driveInfo -and $driveInfo.Free -lt 5500000000) {
-        $freeGB = [math]::Round($driveInfo.Free / 1GB, 2)
-        throw "Za malo wolnego miejsca na dysku ${driveLetter}: (wolne: $freeGB GB, potrzebne min. 5.5 GB)."
-    }
-
-    Write-Host "    Pobieram Qwen2.5-Coder-7B-Instruct (Q4_K_M, ~4.68 GB)..." -ForegroundColor Gray
-    Write-Host "    (W razie przerwania ponowne uruchomienie wznowi pobieranie)" -ForegroundColor DarkGray
-    Download-File -Url $ModelUrl -OutFile $PartPath -Resume
-
-    $downloadedSize = (Get-Item -LiteralPath $PartPath).Length
-    if ($downloadedSize -lt $MinModelBytes) {
-        throw "Pobrany plik modelu jest za maly ($downloadedSize bajtow). Uruchom instalator ponownie, aby wznowic."
-    }
-
-    Move-Item -LiteralPath $PartPath -Destination $ModelPath -Force
-    $gb = [math]::Round($downloadedSize / 1GB, 2)
-    Write-Ok "Pobrano model ($gb GB): $ModelPath"
+if (-not (Test-OllamaApi)) {
+    throw "Usluga Ollama nie odpowiada na $OllamaHost. Uruchom aplikacje Ollama z menu Start i odpal instalator ponownie."
 }
+Write-Ok "Usluga Ollama dziala w tle ($OllamaHost)."
 
-# 5. Dodanie folderu do zmiennej PATH uzytkownika (dla komendy 'ai' w VS Code / PowerShell / CMD)
-Write-Step "Dodawanie komendy 'ai' do zmiennej PATH uzytkownika..."
+# 5. Pobranie modelu 7B (Qwen2.5-Coder-7B)
+Write-Step "Pobieranie modelu $ModelName (~4.7 GB, jednorazowo)..."
+& $OllamaExe pull $ModelName
+if ($LASTEXITCODE -ne 0) {
+    throw "Nie udalo sie pobrac modelu $ModelName (kod wyjscia: $LASTEXITCODE)."
+}
+Write-Ok "Model $ModelName gotowy do pracy 100% offline."
+
+# 6. Dodanie folderu skryptow na poczatek User PATH (komenda 'ai')
+Write-Step "Konfiguracja komendy 'ai' w zmiennej PATH uzytkownika..."
 try {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($null -eq $userPath) { $userPath = "" }
     $normTarget = $TargetDir.TrimEnd("\")
-    $entries = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    $alreadyInPath = $false
-    foreach ($e in $entries) {
-        if ($e.TrimEnd("\") -ieq $normTarget) {
-            $alreadyInPath = $true
-            break
-        }
-    }
-    if (-not $alreadyInPath) {
-        $newPath = if ($entries.Count -gt 0) { ($entries -join ";") + ";" + $normTarget } else { $normTarget }
-        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-        Write-Ok "Dodano '$normTarget' do User PATH (w nowym oknie terminala / VS Code wystarczy wpisac: ai)."
-    } else {
-        Write-Ok "Folder juz znajduje sie w User PATH."
-    }
+    $entries = @($userPath -split ";" | Where-Object {
+        (-not [string]::IsNullOrWhiteSpace($_)) -and ($_.TrimEnd("\") -ine $normTarget)
+    })
+    $newPath = if ($entries.Count -gt 0) { $normTarget + ";" + ($entries -join ";") } else { $normTarget }
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    Write-Ok "Ustawiono '$normTarget' w User PATH."
+
     if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -ieq $normTarget })) {
-        $env:Path = "$env:Path;$normTarget"
+        $env:Path = "$normTarget;$env:Path"
     }
 } catch {
-    Write-Warn "Nie udalo sie automatycznie dodac do PATH: $($_.Exception.Message)"
+    Write-Warn "Nie udalo sie zaktualizowac PATH: $($_.Exception.Message)"
 }
-
-# 6. Podsumowanie
-$totalBytes = (Get-ChildItem -LiteralPath $TargetDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
-$totalGB = [math]::Round($totalBytes / 1GB, 2)
 
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "  GOTOWE! Wszystko zainstalowane w:" -ForegroundColor Green
-Write-Host "  $TargetDir  (lacznie: $totalGB GB)" -ForegroundColor White
+Write-Host "  GOTOWE! Zainstalowano oficjalna Ollame + $ModelName" -ForegroundColor Green
+Write-Host "  Skrypty: $TargetDir" -ForegroundColor White
 Write-Host ""
-Write-Host "  Od teraz dziala w 100% OFFLINE (rowniez w tle dla VS Code)." -ForegroundColor Cyan
-Write-Host "  Komendy w dowolnym terminalu (np. konsola VS Code):" -ForegroundColor Gray
-Write-Host "    ai                  - otwiera czat (uruchamia model w tle i zostawia go tam)" -ForegroundColor Yellow
-Write-Host "    ai -Start           - tylko uruchamia model w tle bez otwierania czatu" -ForegroundColor Yellow
-Write-Host "    ai `"pytanie`"        - szybka odpowiedz na jedno pytanie prosto w terminalu" -ForegroundColor Yellow
-Write-Host "    ai -Status          - sprawdza czy model dziala w tle" -ForegroundColor Yellow
-Write-Host "    ai -Stop            - zatrzymuje model w tle i zwalnia RAM" -ForegroundColor Yellow
-Write-Host "  (Jesli okno terminala bylo otwarte wczesniej, uruchom je ponownie lub uzyj:" -ForegroundColor DarkGray
-Write-Host "   $TargetDir\ai.bat)" -ForegroundColor DarkGray
+Write-Host "  Od teraz dziala w 100% OFFLINE i w tle (bez falszywych alertow)." -ForegroundColor Cyan
+Write-Host "  Komendy w dowolnym terminalu (VS Code / PyCharm / PowerShell):" -ForegroundColor Gray
+Write-Host "    ai                  - otwiera czat (natychmiast po zaladowaniu modelu)" -ForegroundColor Yellow
+Write-Host "    ai -Start           - laduje model 7B w tle bez otwierania czatu" -ForegroundColor Yellow
+Write-Host "    ai `"pytanie`"        - szybka odpowiedz na jedno pytanie w konsoli" -ForegroundColor Yellow
+Write-Host "    ai -Copy `"pytanie`"  - odpowiada i kopiuje kod prosto do schowka" -ForegroundColor Yellow
+Write-Host "    ai -Status          - sprawdza czy model jest zaladowany w RAM/VRAM" -ForegroundColor Yellow
+Write-Host "    ai -Stop            - wyladowuje model z pamieci RAM/VRAM" -ForegroundColor Yellow
+Write-Host "  (W juz otwartym VS Code/PyCharm uruchom ponownie IDE lub otworz nowy terminal)" -ForegroundColor DarkGray
 Write-Host "==========================================================" -ForegroundColor Green

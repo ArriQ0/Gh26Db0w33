@@ -1,82 +1,50 @@
-# Offline Code AI (Qwen2.5-Coder-7B)
+# Offline Code AI (Qwen2.5-Coder-7B + oficjalna Ollama)
 
-Lekki, przenośny asystent AI do kodu działający w konsoli Windows (w tym w terminalu **VS Code**) w **100% offline** — bez konieczności instalowania Pythona ani Ollamy.
+Asystent AI do kodu działający w konsoli Windows (PowerShell, CMD, **VS Code**, **PyCharm**) w **100% offline**.
 
-Całość instaluje się w jednym folderze **`C:\ProgramData\WindowsWidgets`** (folder tworzony jest automatycznie, jeśli nie istnieje):
-- **Model:** `Qwen2.5-Coder-7B-Instruct` (`Q4_K_M`, ~4,68 GB)
-- **Silnik:** przenośne `llama.cpp` (`llama-server.exe`, ~25–39 MB, auto-detekcja GPU Vulkan lub CPU) działające **w tle**
-- **Klient:** czysty PowerShell (`chat.ps1` + `ai.bat`) — natychmiastowe podłączanie do serwera w tle, streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
-
-> **Dlaczego na GitHuba trafiają tylko skrypty (~45 KB)?**  
-> GitHub blokuje pliki powyżej 100 MB, więc nie wrzucasz tam samego pliku modelu (4,68 GB). Instalator `install.ps1` pobiera automatycznie skrypty z Twojego repozytorium, oficjalną binarkę `llama.cpp` z GitHub Releases oraz model 7B bezpośrednio z Hugging Face. Po zakończeniu instalacji internet nie jest już potrzebny.
+- **Silnik:** oficjalna, podpisana cyfrowo **Ollama** (działa natywnie w tle jako usługa — bez fałszywych alarmów antywirusa).
+- **Model:** `qwen2.5-coder:7b` (~4,7 GB, pobierany jednorazowo).
+- **Skrypty konsolowe:** instalowane w standardowym folderze użytkownika **`%LOCALAPPDATA%\offline-code-ai`** — streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
 
 ---
 
-## 1. Jak wrzucić projekt na GitHub (jednorazowo)
+## 1. Instalacja na dowolnym komputerze (jedna komenda)
 
-Wrzuć wszystkie pliki projektu (`install.ps1`, `chat.ps1`, `ai.bat`, `run.bat`, `start-bg.bat`, `stop.bat`, `config.json`, `.gitignore`, `README.md`) do publicznego repozytorium `ArriQ0/Gh26Db0w33`:
+Działa **zarówno w PowerShellu, jak i w CMD**:
 
-```powershell
-git init
-git add .
-git commit -m "Initial offline code AI setup"
-git branch -M main
-git remote add origin https://github.com/ArriQ0/Gh26Db0w33.git
-git push -u origin main
-```
-
----
-
-## 2. Instalacja na dowolnym komputerze (jedna komenda)
-
-Otwórz **PowerShell** i wklej:
-
-```powershell
-irm https://raw.githubusercontent.com/ArriQ0/Gh26Db0w33/main/install.ps1 | iex
+```cmd
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/ArriQ0/Gh26Db0w33/main/install.ps1 | iex"
 ```
 
 Skrypt automatycznie:
-1. Sprawdzi, czy istnieje `C:\ProgramData\WindowsWidgets` (jeśli nie — utworzy go wraz z `bin\` i `models\`).
-2. Pobierze skrypty i konfigurację z repozytorium.
-3. Pobierze najnowszą przenośną wersję `llama.cpp` (Vulkan dla kart GPU lub CPU).
-4. Pobierze model `qwen2.5-coder-7b-instruct-q4_k_m.gguf` (~4,68 GB) z obsługą wznawiania w razie przerwania.
-5. Doda `C:\ProgramData\WindowsWidgets` do `PATH` użytkownika, żeby w terminalu (np. VS Code) działała krótka komenda `ai`.
+1. Tworzy folder `%LOCALAPPDATA%\offline-code-ai` i pobiera skrypty z `ArriQ0/Gh26Db0w33`.
+2. Instaluje oficjalną, podpisaną Ollamę (`winget` lub `OllamaSetup.exe` z `ollama.com`, jeśli nie jest jeszcze zainstalowana).
+3. Uruchamia usługę Ollama w tle i pobiera model `qwen2.5-coder:7b`.
+4. Dodaje folder skryptów do zmiennej `PATH` użytkownika (komenda `ai`).
 
-### Opcjonalne ustawienia przed uruchomieniem jednej komendy
-- Wymuszenie wersji wyłącznie na CPU:
-  ```powershell
-  $env:AI_BACKEND="cpu"; irm https://raw.githubusercontent.com/ArriQ0/Gh26Db0w33/main/install.ps1 | iex
-  ```
-- Inny folder docelowy:
-  ```powershell
-  $env:AI_TARGET_DIR="D:\MojAI"; irm https://raw.githubusercontent.com/ArriQ0/Gh26Db0w33/main/install.ps1 | iex
-  ```
+Po zakończeniu instalacji internet nie jest już potrzebny.
 
 ---
 
-## 3. Praca w tle i używanie w konsoli VS Code (100% offline)
+## 2. Używanie w tle w VS Code / PyCharm / terminalu (100% offline)
 
-Po instalacji otwórz dowolny terminal (np. wbudowany terminal w **VS Code** `` Ctrl+` ``) i używaj krótkiej komendy **`ai`**:
+Po instalacji (w już otwartym IDE zrestartuj IDE raz, żeby złapało nowy `PATH`) wpisujesz w dowolnym terminalu po prostu **`ai`**:
 
 | Komenda w terminalu | Działanie |
 |---|---|
-| `ai` | Otwiera czat; jeśli serwer nie działa — uruchamia model 7B w tle; jeśli już działa — **łączy się natychmiast** (<0,1 s) |
-| `ai -Start` (lub `start-bg.bat`) | Tylko uruchamia model w tle (bez otwierania czatu) |
-| `ai "jak odwrócić listę w Pythonie"` | Szybka jednorazowa odpowiedź prosto w terminalu VS Code |
+| `ai` | Otwiera czat (utrzymuje model w pamięci w tle przez `30m` — kolejne `ai` startuje natychmiast) |
+| `ai -Start` *(lub `start-bg.bat`)* | Wstępnie ładuje model 7B do pamięci w tle bez otwierania czatu |
+| `ai "jak odwrócić listę w Pythonie"` | Szybka jednorazowa odpowiedź prosto w konsoli |
 | `ai -Copy "napisz quicksort w C++"` | Szybka odpowiedź + automatyczne skopiowanie kodu do schowka |
-| `ai -Status` | Sprawdza, czy model działa w tle (PID, port, użyty RAM) |
-| `ai -Stop` (lub `stop.bat`) | Wyłącza model w tle i zwalnia ~5 GB RAM/VRAM |
-| `ai -CpuOnly` | Wymusza uruchomienie w trybie samego CPU |
-
-Gdy zamkniesz czat przez `/exit` albo zamkniesz panel terminala w VS Code, **model nadal zostaje w tle**, więc przy kolejnym `ai` odpowiada od razu bez ponownego ładowania.
-
-*(Jeśli VS Code był otwarty jeszcze przed instalacją, otwórz w nim nowy terminal albo uruchom bezpośrednio `C:\ProgramData\WindowsWidgets\ai.bat`.)*
+| `ai -Status` | Pokazuje wersję Ollamy oraz użycie RAM/VRAM przez załadowany model |
+| `ai -Stop` *(lub `stop.bat`)* | Natychmiast wyładowuje model 7B z RAM/VRAM |
+| `ai -CpuOnly` | Wymusza generowanie na samym CPU |
 
 ---
 
-## 4. Komendy wewnątrz czatu (kopiowanie i praca z kodem)
+## 3. Komendy wewnątrz czatu
 
-Zwykłe zaznaczanie tekstu myszką w konsoli działa normalnie, a dodatkowo masz szybkie komendy:
+Zwykłe zaznaczanie tekstu myszką działa normalnie, a dodatkowo masz:
 
 | Komenda | Działanie |
 |---|---|
@@ -84,19 +52,19 @@ Zwykłe zaznaczanie tekstu myszką w konsoli działa normalnie, a dodatkowo masz
 | `/copy 1`, `/copy 2` | Kopiuje konkretny (N-ty) blok kodu z ostatniej odpowiedzi |
 | `/copy all` lub `/ca` | Kopiuje **całą** ostatnią odpowiedź do schowka |
 | `/paste [pytanie]` lub `/p` | Wkleja kod ze schowka i wysyła go razem z pytaniem (np. `/p znajdź błąd`) |
-| `/file plik.py [pytanie]` lub `/f` | Wczytuje lokalny plik z Twojego projektu (np. z folderu otwartego w VS Code) i wysyła go z pytaniem |
+| `/file plik.py [pytanie]` lub `/f` | Wczytuje lokalny plik z Twojego projektu i wysyła go z pytaniem |
 | `/m` | Tryb wieloliniowy — wklejasz wiele linii kodu i kończysz linią `/end` |
 | `/clear` | Czyści historię rozmowy |
 | `/help` | Wyświetla listę komend |
-| `/exit` lub `/q` | Zamyka czat (**model zostaje w tle**) |
-| `/stop` | Zamyka czat **i zatrzymuje model w tle** (zwalnia RAM/VRAM) |
+| `/exit` lub `/q` | Zamyka czat (model zostaje w pamięci w tle zgodnie z `keep_alive`) |
+| `/stop` | Zamyka czat **i natychmiast wyładowuje model** z RAM/VRAM |
 
 ---
 
-## 5. Konfiguracja (`config.json`)
+## 4. Konfiguracja (`config.json`)
 
-W pliku `C:\ProgramData\WindowsWidgets\config.json` możesz zmienić m.in.:
-- `ctx_size` — długość pamięci kontekstu (domyślnie `8192`; na mocniejszym sprzęcie możesz zwiększyć do `16384` lub `32768`),
-- `gpu_layers` — `"auto"` (domyślnie) lub `"0"` (tylko CPU),
-- `temperature` — `0.2` (niska wartość = bardziej precyzyjny i powtarzalny kod),
-- `system_prompt` — instrukcja zachowania modelu.
+W pliku `%LOCALAPPDATA%\offline-code-ai\config.json` możesz zmienić m.in.:
+- `model` — np. `qwen2.5-coder:7b` lub większy `qwen2.5-coder:14b`,
+- `keep_alive` — ile czasu model ma zostać w pamięci po zamknięciu czatu (domyślnie `"30m"`, albo `"-1"` żeby trzymał go cały czas do ręcznego `ai -Stop`),
+- `ctx_size` — okno kontekstu (domyślnie `8192`),
+- `temperature` — `0.2` (niska wartość = precyzyjny kod).

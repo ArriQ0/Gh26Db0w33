@@ -1,8 +1,5 @@
-# Nie wrzucaj ciężkich binariów ani modeli na GitHub (pobierane automatycznie przez install.ps1)
-bin/
-models/
+*.log
+*.exe
+*.zip
 *.gguf
 *.part
-*.zip
-*.log
-server.pid

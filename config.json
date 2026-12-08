@@ -1,10 +1,9 @@
 {
-  "model": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
-  "port": 18434,
+  "model": "qwen2.5-coder:7b",
+  "host": "http://127.0.0.1:11434",
   "ctx_size": 8192,
-  "gpu_layers": "auto",
-  "threads": 0,
   "temperature": 0.2,
   "max_tokens": 2048,
+  "keep_alive": "30m",
   "system_prompt": "Jesteś precyzyjnym asystentem programistycznym działającym lokalnie w konsoli. Odpowiadaj po polsku (chyba że użytkownik pisze w innym języku). Dawaj poprawne, działające i zwięzłe rozwiązania programistyczne bez zbędnego lania wody. Każdy fragment kodu umieszczaj w poprawnych blokach Markdown (```język ... ```). Jeśli pytanie jest niejasne lub w kodzie jest błąd, wskaż konkretną przyczynę i pokaż poprawiony kod."
 }

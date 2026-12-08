@@ -1,6 +1,6 @@
 # ==============================================================================
-# Offline Code AI - Console Client & Background Server Manager
-# 100% Offline | PowerShell 5.1 & 7+ | Persistent Background Mode (VS Code ready)
+# Offline Code AI - Console Client for Official Ollama (100% Offline)
+# PowerShell 5.1 & 7+ | VS Code / PyCharm / PowerShell / CMD Ready
 # ==============================================================================
 param(
     [switch]$Start,
@@ -21,24 +21,18 @@ try {
 } catch {}
 
 $BaseDir    = $PSScriptRoot
-$BinDir     = Join-Path $BaseDir "bin"
-$ModelsDir  = Join-Path $BaseDir "models"
 $ConfigPath = Join-Path $BaseDir "config.json"
-$ServerExe  = Join-Path $BinDir  "llama-server.exe"
-$ServerLog  = Join-Path $BaseDir "server.log"
-$PidFile    = Join-Path $BaseDir "server.pid"
 
 # --- Konfiguracja domyslna ---
 $DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). Dawaj poprawne, dzialajace i zwiezle rozwiazania bez lania wody. Kazdy fragment kodu umieszczaj w poprawnych blokach Markdown (```jezyk ... ```).'
 
 $Cfg = [ordered]@{
-    model         = "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
-    port          = 18434
+    model         = "qwen2.5-coder:7b"
+    host          = "http://127.0.0.1:11434"
     ctx_size      = 8192
-    gpu_layers    = "auto"
-    threads       = 0
     temperature   = 0.2
     max_tokens    = 2048
+    keep_alive    = "30m"
     system_prompt = $DefaultSystemPrompt
 }
 
@@ -46,7 +40,7 @@ if (Test-Path -LiteralPath $ConfigPath) {
     try {
         $rawCfg = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
         $parsed = $rawCfg | ConvertFrom-Json
-        foreach ($key in @("model", "port", "ctx_size", "gpu_layers", "threads", "temperature", "max_tokens", "system_prompt")) {
+        foreach ($key in @("model", "host", "ctx_size", "temperature", "max_tokens", "keep_alive", "system_prompt")) {
             if ($null -ne $parsed.$key) {
                 $Cfg[$key] = $parsed.$key
             }
@@ -56,299 +50,192 @@ if (Test-Path -LiteralPath $ConfigPath) {
     }
 }
 
-if ($CpuOnly) {
-    $Cfg["gpu_layers"] = "0"
-}
-
-$ModelPath = Join-Path $ModelsDir $Cfg["model"]
+$OllamaHost = ([string]$Cfg["host"]).TrimEnd("/")
+$ModelName  = [string]$Cfg["model"]
 
 # --- Obsluga aliasow typu --stop / --start / --status / --copy ---
 if ($Query -and $Query.Count -gt 0) {
     $filtered = New-Object System.Collections.Generic.List[string]
     foreach ($arg in $Query) {
         switch -Regex ($arg) {
-            '^(--stop|/stop)$'       { $Stop    = $true }
-            '^(--start|/start)$'     { $Start   = $true }
-            '^(--status|/status)$'   { $Status  = $true }
-            '^(--cpu|--cpuonly)$'    { $CpuOnly = $true; $Cfg["gpu_layers"] = "0" }
-            '^(--copy|-c)$'          { $Copy    = $true }
-            default                  { $filtered.Add($arg) }
+            '^(--stop|/stop)$'     { $Stop    = $true }
+            '^(--start|/start)$'   { $Start   = $true }
+            '^(--status|/status)$' { $Status  = $true }
+            '^(--cpu|--cpuonly)$'  { $CpuOnly = $true }
+            '^(--copy|-c)$'        { $Copy    = $true }
+            default                { $filtered.Add($arg) }
         }
     }
     $Query = $filtered.ToArray()
 }
 
-# --- Zarzadzanie serwerem w tle ---
+# --- Funkcje polaczenia z oficjalna usluga Ollama ---
 $script:LastReply      = ""
 $script:LastCodeBlocks = [string[]]@()
 
-function Get-ServerState {
-    if (Test-Path -LiteralPath $PidFile) {
-        try {
-            $raw = [System.IO.File]::ReadAllText($PidFile, [System.Text.Encoding]::UTF8)
-            return ($raw | ConvertFrom-Json)
-        } catch {}
+function Find-OllamaExe {
+    $cmd = Get-Command "ollama.exe" -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) {
+        return $cmd.Source
+    }
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"),
+        (Join-Path $env:ProgramFiles "Ollama\ollama.exe")
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) {
+            return $c
+        }
     }
     return $null
 }
 
-function Save-ServerState {
-    param(
-        [int]$ProcessId,
-        [int]$Port,
-        [string]$Mode
-    )
-    $obj = @{
-        pid   = $ProcessId
-        port  = $Port
-        mode  = $Mode
-        model = [string]$Cfg["model"]
+function Get-OllamaVersion {
+    try {
+        $resp = Invoke-RestMethod -Uri "$OllamaHost/api/version" -TimeoutSec 2 -ErrorAction Stop
+        return [string]$resp.version
+    } catch {
+        return $null
     }
-    $json = $obj | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($PidFile, $json, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-function Test-ServerHealth {
-    param([int]$Port)
+function Ensure-OllamaRunning {
+    $ver = Get-OllamaVersion
+    if ($ver) {
+        return $ver
+    }
+
+    $ollamaExe = Find-OllamaExe
+    if (-not $ollamaExe) {
+        throw "Nie znaleziono oficjalnej aplikacji Ollama. Uruchom najpierw install.ps1."
+    }
+
+    Write-Host "[i] Uruchamiam oficjalna usluge Ollama w tle..." -ForegroundColor DarkGray
+    $ollamaDir = Split-Path -Parent $ollamaExe
+    $ollamaApp = Join-Path $ollamaDir "ollama app.exe"
+
+    if (Test-Path -LiteralPath $ollamaApp) {
+        Start-Process -FilePath $ollamaApp
+    } else {
+        Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Minimized
+    }
+
+    $deadline = (Get-Date).AddSeconds(35)
+    while ((Get-Date) -lt $deadline) {
+        $ver = Get-OllamaVersion
+        if ($ver) {
+            return $ver
+        }
+        Start-Sleep -Milliseconds 400
+    }
+
+    throw "Usluga Ollama nie odpowiada na $OllamaHost. Uruchom aplikacje Ollama z menu Start."
+}
+
+function Invoke-OllamaJsonPost {
+    param(
+        [string]$Endpoint,
+        [hashtable]$BodyObj,
+        [int]$TimeoutSec = 180
+    )
+
+    $url   = "$OllamaHost$Endpoint"
+    $json  = $BodyObj | ConvertTo-Json -Depth 10 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+
+    $req = [System.Net.HttpWebRequest]::Create($url)
+    $req.Method           = "POST"
+    $req.ContentType      = "application/json; charset=utf-8"
+    $req.ContentLength    = $bytes.Length
+    $req.Timeout          = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+
+    $reqStream = $req.GetRequestStream()
     try {
-        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-        return ($resp.StatusCode -eq 200)
+        $reqStream.Write($bytes, 0, $bytes.Length)
+    } finally {
+        $reqStream.Dispose()
+    }
+
+    $resp = $req.GetResponse()
+    try {
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try {
+            return $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $resp.Close()
+    }
+}
+
+function Stop-LoadedModel {
+    if (-not (Get-OllamaVersion)) {
+        return $false
+    }
+    try {
+        Invoke-OllamaJsonPost -Endpoint "/api/chat" -BodyObj @{
+            model      = $ModelName
+            messages   = @()
+            stream     = $false
+            keep_alive = 0
+        } -TimeoutSec 30 | Out-Null
+        return $true
     } catch {
         return $false
     }
 }
 
-function Get-RunningServerProcess {
-    # 1. Sprawdz zapisany PID (upewnij sie, ze to nadal llama-server)
-    $state = Get-ServerState
-    if ($state -and $state.pid) {
-        $p = Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue
-        if ($p -and $p.ProcessName -ieq "llama-server") {
-            return $p
-        }
+function Start-PreloadModel {
+    Ensure-OllamaRunning | Out-Null
+    Write-Host "[i] Ladowanie modelu $ModelName do pamieci..." -ForegroundColor DarkGray
+    $opts = @{
+        num_ctx = [int]$Cfg["ctx_size"]
     }
-
-    # 2. Fallback: szukaj llama-server uruchomionego dokladnie z naszego bin\
-    try {
-        $normExe = $ServerExe.ToLowerInvariant()
-        $cimProcs = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'llama-server.exe'" -ErrorAction SilentlyContinue
-        foreach ($cp in $cimProcs) {
-            if ($cp.ExecutablePath -and $cp.ExecutablePath.ToLowerInvariant() -eq $normExe) {
-                return (Get-Process -Id ([int]$cp.ProcessId) -ErrorAction SilentlyContinue)
-            }
-        }
-    } catch {}
-
-    return $null
-}
-
-function Stop-BackgroundServer {
-    $stopped = $false
-    $proc = Get-RunningServerProcess
-    if ($proc) {
-        try {
-            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
-            $stopped = $true
-        } catch {}
+    if ($CpuOnly) {
+        $opts["num_gpu"] = 0
     }
-
-    if (Test-Path -LiteralPath $PidFile) {
-        Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
-    }
-    return $stopped
-}
-
-function Get-FreePort {
-    param([int]$PreferredPort = 18434)
-    foreach ($p in @($PreferredPort, 0)) {
-        try {
-            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $p)
-            $listener.Start()
-            $assigned = $listener.LocalEndpoint.Port
-            $listener.Stop()
-            return $assigned
-        } catch {}
-    }
-    return $PreferredPort
-}
-
-function Start-DetachedLlamaProcess {
-    param(
-        [int]$Port,
-        [string]$GpuLayers
-    )
-
-    $argsParts = @(
-        "-m", "`"$ModelPath`"",
-        "--host", "127.0.0.1",
-        "--port", "$Port",
-        "-c", "$($Cfg['ctx_size'])",
-        "-ngl", "$GpuLayers",
-        "--log-file", "`"$ServerLog`""
-    )
-    if ([int]$Cfg["threads"] -gt 0) {
-        $argsParts += @("-t", "$($Cfg['threads'])")
-    }
-
-    $cmdLine = "`"$ServerExe`" " + ($argsParts -join " ")
-
-    # Preferuj Win32_Process.Create: proces przezywa zamkniecie terminala VS Code / PowerShella
-    try {
-        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
-        $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
-            CommandLine               = $cmdLine
-            CurrentDirectory          = $BinDir
-            ProcessStartupInformation = $startup
-        }
-        if ($res.ReturnValue -eq 0 -and $res.ProcessId) {
-            return [int]$res.ProcessId
-        }
-    } catch {}
-
-    # Fallback: Start-Process (UseShellExecute = true, bez przekierowan potokow)
-    $p = Start-Process -FilePath $ServerExe `
-        -ArgumentList $argsParts `
-        -WorkingDirectory $BinDir `
-        -WindowStyle Hidden `
-        -PassThru
-    return [int]$p.Id
-}
-
-function Wait-ServerReady {
-    param(
-        [int]$ProcessId,
-        [int]$Port,
-        [int]$TimeoutSec = 180
-    )
-
-    $deadline  = (Get-Date).AddSeconds($TimeoutSec)
-    $spinChars = @("|", "/", "-", "\")
-    $spinIdx   = 0
-
-    while ((Get-Date) -lt $deadline) {
-        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
-        if (-not $proc -or $proc.HasExited) {
-            Write-Host "`r                                                        `r" -NoNewline
-            return $false
-        }
-
-        if (Test-ServerHealth -Port $Port) {
-            Write-Host "`r                                                        `r" -NoNewline
-            return $true
-        }
-
-        $ch = $spinChars[$spinIdx % $spinChars.Length]
-        $spinIdx++
-        Write-Host "`r[$ch] Uruchamiam model 7B w tle (ladowanie do pamieci)..." -NoNewline -ForegroundColor DarkGray
-        Start-Sleep -Milliseconds 350
-    }
-
-    Write-Host ""
-    return $false
-}
-
-function Ensure-BackgroundServer {
-    # 1. Jesli serwer juz dziala w tle, podlacz sie natychmiast
-    $state = Get-ServerState
-    $existingProc = Get-RunningServerProcess
-    if ($existingProc) {
-        $existingPort = if ($state -and $state.port) { [int]$state.port } else { [int]$Cfg["port"] }
-        if (Test-ServerHealth -Port $existingPort) {
-            return @{
-                Port    = $existingPort
-                Mode    = if ($state -and $state.mode) { [string]$state.mode } else { "Tlo" }
-                Reused  = $true
-                Pid     = $existingProc.Id
-            }
-        }
-        # Moze nadal sie laduje w tle - poczekaj chwilke
-        if (Wait-ServerReady -ProcessId $existingProc.Id -Port $existingPort -TimeoutSec 60) {
-            return @{
-                Port    = $existingPort
-                Mode    = if ($state -and $state.mode) { [string]$state.mode } else { "Tlo" }
-                Reused  = $true
-                Pid     = $existingProc.Id
-            }
-        }
-        Stop-BackgroundServer | Out-Null
-    } elseif (Test-ServerHealth -Port ([int]$Cfg["port"])) {
-        return @{
-            Port   = [int]$Cfg["port"]
-            Mode   = "Tlo"
-            Reused = $true
-            Pid    = 0
-        }
-    }
-
-    # 2. Uruchom nowy serwer w tle
-    if (-not (Test-Path -LiteralPath $ServerExe)) {
-        throw "Nie znaleziono silnika: $ServerExe. Uruchom najpierw install.ps1."
-    }
-    if (-not (Test-Path -LiteralPath $ModelPath)) {
-        throw "Nie znaleziono modelu: $ModelPath. Uruchom najpierw install.ps1."
-    }
-
-    $port = Get-FreePort -PreferredPort ([int]$Cfg["port"])
-    $gpuMode = [string]$Cfg["gpu_layers"]
-
-    if (Test-Path -LiteralPath $ServerLog) {
-        Remove-Item -LiteralPath $ServerLog -Force -ErrorAction SilentlyContinue
-    }
-
-    $serverPid = Start-DetachedLlamaProcess -Port $port -GpuLayers $gpuMode
-    $ready = Wait-ServerReady -ProcessId $serverPid -Port $port -TimeoutSec 180
-
-    if (-not $ready -and $gpuMode -ne "0") {
-        Write-Host "[!] Tryb GPU niedostepny lub brak VRAM - przelaczam automatycznie na CPU..." -ForegroundColor Yellow
-        try { Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue } catch {}
-        $gpuMode = "0"
-        $serverPid = Start-DetachedLlamaProcess -Port $port -GpuLayers "0"
-        $ready = Wait-ServerReady -ProcessId $serverPid -Port $port -TimeoutSec 180
-    }
-
-    if (-not $ready) {
-        try { Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue } catch {}
-        if (Test-Path -LiteralPath $ServerLog) {
-            Write-Host "--- Ostatnie linie logu (server.log) ---" -ForegroundColor DarkYellow
-            Get-Content -LiteralPath $ServerLog -Tail 20 | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
-        }
-        throw "Nie udalo sie uruchomic llama-server.exe."
-    }
-
-    $modeLabel = if ($gpuMode -eq "0") { "CPU" } else { "GPU/Auto" }
-    Save-ServerState -ProcessId $serverPid -Port $port -Mode $modeLabel
-
-    return @{
-        Port   = $port
-        Mode   = $modeLabel
-        Reused = $false
-        Pid    = $serverPid
-    }
+    Invoke-OllamaJsonPost -Endpoint "/api/chat" -BodyObj @{
+        model      = $ModelName
+        messages   = @()
+        stream     = $false
+        keep_alive = $Cfg["keep_alive"]
+        options    = $opts
+    } -TimeoutSec 180 | Out-Null
 }
 
 # --- Obsluga szybkich trybow: -Stop, -Status, -Start ---
 if ($Stop) {
-    if (Stop-BackgroundServer) {
-        Write-Host "[OK] Zatrzymano lokalny serwer AI w tle i zwolniono pamiec." -ForegroundColor Green
+    if (Stop-LoadedModel) {
+        Write-Host "[OK] Wyladowano model $ModelName z pamieci RAM/VRAM." -ForegroundColor Green
     } else {
-        Write-Host "[i] Serwer AI nie byl uruchomiony." -ForegroundColor DarkGray
+        Write-Host "[i] Usluga Ollama nie dziala lub model nie byl zaladowany." -ForegroundColor DarkGray
     }
     exit 0
 }
 
 if ($Status) {
-    $proc  = Get-RunningServerProcess
-    $state = Get-ServerState
-    if ($proc) {
-        $port  = if ($state -and $state.port) { [int]$state.port } else { [int]$Cfg["port"] }
-        $mode  = if ($state -and $state.mode) { [string]$state.mode } else { "?" }
-        $ramGB = [math]::Round($proc.WorkingSet64 / 1GB, 2)
-        $ok    = Test-ServerHealth -Port $port
-        $hp    = if ($ok) { "GOTOWY" } else { "LADOWANIE..." }
-        Write-Host "[OK] Serwer AI dziala w tle ($hp)" -ForegroundColor Green
-        Write-Host "     PID: $($proc.Id) | Port: 127.0.0.1:$port | Tryb: $mode | RAM: $ramGB GB" -ForegroundColor Gray
-    } else {
-        Write-Host "[i] Serwer AI nie dziala w tle. Uruchom go przez: ai lub ai -Start" -ForegroundColor Yellow
+    $ver = Get-OllamaVersion
+    if (-not $ver) {
+        Write-Host "[i] Usluga Ollama nie jest uruchomiona. Wpisz: ai lub ai -Start" -ForegroundColor Yellow
+        exit 0
+    }
+
+    Write-Host "[OK] Oficjalna Ollama v$ver dziala w tle ($OllamaHost)" -ForegroundColor Green
+    try {
+        $ps = Invoke-RestMethod -Uri "$OllamaHost/api/ps" -TimeoutSec 5 -ErrorAction Stop
+        if ($ps.models -and $ps.models.Count -gt 0) {
+            foreach ($m in $ps.models) {
+                $totalGB = [math]::Round(($m.size / 1GB), 2)
+                $vramGB  = [math]::Round(($m.size_vram / 1GB), 2)
+                Write-Host "     Zaladowany model: $($m.name) | Razem: $totalGB GB (GPU VRAM: $vramGB GB)" -ForegroundColor Cyan
+            }
+        } else {
+            Write-Host "     Brak aktywnie zaladowanego modelu w pamieci (zaladuje sie przy pierwszym 'ai')." -ForegroundColor Gray
+        }
+    } catch {
+        Write-Host "     Nie udalo sie odczytac listy zaladowanych modeli." -ForegroundColor DarkGray
     }
     exit 0
 }
@@ -528,20 +415,27 @@ function Write-StreamToken {
     }
 }
 
-function Invoke-ChatStream {
+function Invoke-OllamaChatStream {
     param(
-        [int]$Port,
         [System.Collections.Generic.List[object]]$Messages
     )
 
-    $url = "http://127.0.0.1:$Port/v1/chat/completions"
+    $url = "$OllamaHost/api/chat"
+    $options = @{
+        num_ctx     = [int]$Cfg["ctx_size"]
+        temperature = [double]$Cfg["temperature"]
+        num_predict = [int]$Cfg["max_tokens"]
+    }
+    if ($CpuOnly) {
+        $options["num_gpu"] = 0
+    }
 
     $payloadObj = @{
-        model       = $Cfg["model"]
-        messages    = $Messages.ToArray()
-        temperature = [double]$Cfg["temperature"]
-        max_tokens  = [int]$Cfg["max_tokens"]
-        stream      = $true
+        model      = $ModelName
+        messages   = $Messages.ToArray()
+        stream     = $true
+        keep_alive = $Cfg["keep_alive"]
+        options    = $options
     }
 
     $json  = $payloadObj | ConvertTo-Json -Depth 10 -Compress
@@ -577,21 +471,26 @@ function Invoke-ChatStream {
             while (-not $reader.EndOfStream) {
                 $line = $reader.ReadLine()
                 if ([string]::IsNullOrWhiteSpace($line)) { continue }
-                if (-not $line.StartsWith("data: ")) { continue }
-
-                $data = $line.Substring(6).Trim()
-                if ($data -eq "[DONE]") { break }
 
                 try {
-                    $chunk = $data | ConvertFrom-Json
-                    if ($chunk.choices -and $chunk.choices.Count -gt 0) {
-                        $delta = $chunk.choices[0].delta.content
-                        if ($null -ne $delta -and $delta.Length -gt 0) {
-                            $fullReply.Append($delta) | Out-Null
-                            Write-StreamToken -Token $delta -State $renderState
-                        }
-                    }
-                } catch {}
+                    $chunk = $line | ConvertFrom-Json
+                } catch {
+                    continue
+                }
+
+                if ($chunk.error) {
+                    throw [string]$chunk.error
+                }
+
+                if ($chunk.message -and $null -ne $chunk.message.content -and $chunk.message.content.Length -gt 0) {
+                    $delta = [string]$chunk.message.content
+                    $fullReply.Append($delta) | Out-Null
+                    Write-StreamToken -Token $delta -State $renderState
+                }
+
+                if ($chunk.done -eq $true) {
+                    break
+                }
             }
             if ($renderState.PrefixBuf.Length -gt 0) {
                 Write-Host $renderState.PrefixBuf -NoNewline -ForegroundColor White
@@ -619,24 +518,20 @@ function Show-Help {
     Write-Host "  /m                      - tryb wieloliniowy (zakoncz linia: /end)" -ForegroundColor Gray
     Write-Host "  /clear                  - czysci historie rozmowy" -ForegroundColor Gray
     Write-Host "  /help                   - wyswietla ta pomoc" -ForegroundColor Gray
-    Write-Host "  /exit (lub /q)          - zamyka czat (model ZOSTAJACY w tle!)" -ForegroundColor Gray
-    Write-Host "  /stop                   - zamyka czat I zatrzymuje model w tle (zwalnia RAM)" -ForegroundColor Gray
+    Write-Host "  /exit (lub /q)          - zamyka czat (model ZOSTAJACY w pamieci przez $($Cfg['keep_alive']))" -ForegroundColor Gray
+    Write-Host "  /stop                   - zamyka czat I wyladowuje model z pamieci RAM/VRAM" -ForegroundColor Gray
     Write-Host ""
 }
 
-# --- Upewnij sie, ze serwer dziala w tle ---
-$srv = Ensure-BackgroundServer
-$Port = [int]$srv.Port
+# --- Upewnij sie, ze oficjalna Ollama dziala ---
+$ollamaVer = Ensure-OllamaRunning
 
-# Tryb tylko startu w tle (ai -Start lub start-bg.bat)
+# Tryb wstepnego zaladowania modelu w tle (ai -Start lub start-bg.bat)
 if ($Start) {
-    if ($srv.Reused) {
-        Write-Host "[OK] Model 7B juz dziala w tle (127.0.0.1:$Port, $($srv.Mode))." -ForegroundColor Green
-    } else {
-        Write-Host "[OK] Model 7B uruchomiony w tle (127.0.0.1:$Port, $($srv.Mode))." -ForegroundColor Green
-    }
-    Write-Host "     W dowolnej konsoli (np. VS Code) wpisz: ai" -ForegroundColor Gray
-    Write-Host "     Aby zatrzymac i zwolnic pamiec:        ai -Stop" -ForegroundColor DarkGray
+    Start-PreloadModel
+    Write-Host "[OK] Model $ModelName zaladowany w tle (Ollama v$ollamaVer, keep_alive=$($Cfg['keep_alive']))." -ForegroundColor Green
+    Write-Host "     W dowolnym terminalu (VS Code / PyCharm) wpisz: ai" -ForegroundColor Gray
+    Write-Host "     Aby zwolnic RAM/VRAM od razu:                  ai -Stop" -ForegroundColor DarkGray
     exit 0
 }
 
@@ -648,7 +543,7 @@ if ($Query -and $Query.Count -gt 0) {
         $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
         $Messages.Add(@{ role = "user";   content = $singleQuestion })
 
-        $reply = Invoke-ChatStream -Port $Port -Messages $Messages
+        $reply = Invoke-OllamaChatStream -Messages $Messages
         if ($Copy -and -not [string]::IsNullOrEmpty($reply)) {
             $blocks = Extract-CodeBlocks -Markdown $reply
             $toCopy = if ($blocks.Count -gt 0) { $blocks[-1] } else { $reply }
@@ -662,17 +557,12 @@ if ($Query -and $Query.Count -gt 0) {
 }
 
 # --- Tryb pelnego czatu interaktywnego ---
-$statusMsg = if ($srv.Reused) {
-    "[OK] Polaczono natychmiast z serwerem w tle ($($srv.Mode), localhost:$Port)."
-} else {
-    "[OK] Model 7B uruchomiony w tle ($($srv.Mode), localhost:$Port)."
-}
-
+$cpuNote = if ($CpuOnly) { " | Tryb: CPU" } else { "" }
 Write-Host "==========================================================" -ForegroundColor DarkCyan
-Write-Host "  Offline Code AI  |  Model: $($Cfg['model'])" -ForegroundColor White
-Write-Host "  $statusMsg" -ForegroundColor Green
+Write-Host "  Offline Code AI  |  Model: $ModelName$cpuNote" -ForegroundColor White
+Write-Host "  Silnik: oficjalna Ollama v$ollamaVer (100% OFFLINE)" -ForegroundColor Green
 Write-Host "==========================================================" -ForegroundColor DarkCyan
-Write-Host "  /copy (kod) | /paste (schowek) | /file | /exit (zostaje w tle) | /stop (wylacza)" -ForegroundColor DarkGray
+Write-Host "  /copy (kod) | /paste (schowek) | /file | /exit (zostaje w tle) | /stop (zwalnia RAM)" -ForegroundColor DarkGray
 Write-Host ""
 
 $Messages = New-Object System.Collections.Generic.List[object]
@@ -821,7 +711,7 @@ while ($true) {
     Write-Host ""
     Write-Host "AI>" -ForegroundColor Cyan
     try {
-        $reply = Invoke-ChatStream -Port $Port -Messages $Messages
+        $reply = Invoke-OllamaChatStream -Messages $Messages
         if (-not [string]::IsNullOrEmpty($reply)) {
             $Messages.Add(@{ role = "assistant"; content = $reply })
             $script:LastReply = $reply
@@ -840,14 +730,14 @@ while ($true) {
         }
         Write-Host ""
         Write-Host "[BLAD] Nie udalo sie uzyskac odpowiedzi: $($_.Exception.Message)" -ForegroundColor Red
-        Write-Host "       Jesli serwer w tle przestal odpowiadac, wpisz /stop i uruchom ponownie." -ForegroundColor Yellow
+        Write-Host "       Upewnij sie, ze model jest pobrany (ollama pull $ModelName) i Ollama dziala." -ForegroundColor Yellow
     }
     Write-Host ""
 }
 
 if ($stopOnExit) {
-    Stop-BackgroundServer | Out-Null
-    Write-Host "[OK] Czat zamkniety i serwer AI w tle zostal zatrzymany." -ForegroundColor Yellow
+    Stop-LoadedModel | Out-Null
+    Write-Host "[OK] Czat zamkniety i model $ModelName zostal wyladowany z pamieci." -ForegroundColor Yellow
 } else {
-    Write-Host "[i] Czat zamkniety. Model nadal dziala w tle (otworz ponownie: ai | wylacz: ai -Stop)." -ForegroundColor DarkGray
+    Write-Host "[i] Czat zamkniety. Model zostaje w pamieci w tle przez $($Cfg['keep_alive']) (otworz: ai | wylacz: ai -Stop)." -ForegroundColor DarkGray
 }
