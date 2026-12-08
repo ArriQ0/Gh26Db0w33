@@ -99,7 +99,7 @@ try {
 
 # 2. Kopiowanie lub pobieranie plikow aplikacji z repozytorium
 Write-Step "Instalacja skryptow aplikacji..."
-$AppFiles = @("chat.ps1", "run.bat", "config.json")
+$AppFiles = @("chat.ps1", "ai.bat", "run.bat", "start-bg.bat", "stop.bat", "config.json")
 $IsLocalSource = (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) -and (Test-Path (Join-Path $PSScriptRoot "chat.ps1"))
 
 if ($IsLocalSource) {
@@ -256,7 +256,35 @@ if ($needModel) {
     Write-Ok "Pobrano model ($gb GB): $ModelPath"
 }
 
-# 5. Podsumowanie
+# 5. Dodanie folderu do zmiennej PATH uzytkownika (dla komendy 'ai' w VS Code / PowerShell / CMD)
+Write-Step "Dodawanie komendy 'ai' do zmiennej PATH uzytkownika..."
+try {
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($null -eq $userPath) { $userPath = "" }
+    $normTarget = $TargetDir.TrimEnd("\")
+    $entries = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $alreadyInPath = $false
+    foreach ($e in $entries) {
+        if ($e.TrimEnd("\") -ieq $normTarget) {
+            $alreadyInPath = $true
+            break
+        }
+    }
+    if (-not $alreadyInPath) {
+        $newPath = if ($entries.Count -gt 0) { ($entries -join ";") + ";" + $normTarget } else { $normTarget }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        Write-Ok "Dodano '$normTarget' do User PATH (w nowym oknie terminala / VS Code wystarczy wpisac: ai)."
+    } else {
+        Write-Ok "Folder juz znajduje sie w User PATH."
+    }
+    if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -ieq $normTarget })) {
+        $env:Path = "$env:Path;$normTarget"
+    }
+} catch {
+    Write-Warn "Nie udalo sie automatycznie dodac do PATH: $($_.Exception.Message)"
+}
+
+# 6. Podsumowanie
 $totalBytes = (Get-ChildItem -LiteralPath $TargetDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 $totalGB = [math]::Round($totalBytes / 1GB, 2)
 
@@ -265,7 +293,13 @@ Write-Host "==========================================================" -Foregro
 Write-Host "  GOTOWE! Wszystko zainstalowane w:" -ForegroundColor Green
 Write-Host "  $TargetDir  (lacznie: $totalGB GB)" -ForegroundColor White
 Write-Host ""
-Write-Host "  Od teraz dziala w 100% OFFLINE." -ForegroundColor Cyan
-Write-Host "  Uruchomienie w konsoli:" -ForegroundColor Gray
-Write-Host "    $TargetDir\run.bat" -ForegroundColor Yellow
+Write-Host "  Od teraz dziala w 100% OFFLINE (rowniez w tle dla VS Code)." -ForegroundColor Cyan
+Write-Host "  Komendy w dowolnym terminalu (np. konsola VS Code):" -ForegroundColor Gray
+Write-Host "    ai                  - otwiera czat (uruchamia model w tle i zostawia go tam)" -ForegroundColor Yellow
+Write-Host "    ai -Start           - tylko uruchamia model w tle bez otwierania czatu" -ForegroundColor Yellow
+Write-Host "    ai `"pytanie`"        - szybka odpowiedz na jedno pytanie prosto w terminalu" -ForegroundColor Yellow
+Write-Host "    ai -Status          - sprawdza czy model dziala w tle" -ForegroundColor Yellow
+Write-Host "    ai -Stop            - zatrzymuje model w tle i zwalnia RAM" -ForegroundColor Yellow
+Write-Host "  (Jesli okno terminala bylo otwarte wczesniej, uruchom je ponownie lub uzyj:" -ForegroundColor DarkGray
+Write-Host "   $TargetDir\ai.bat)" -ForegroundColor DarkGray
 Write-Host "==========================================================" -ForegroundColor Green

@@ -5,3 +5,4 @@ models/
 *.part
 *.zip
 *.log
+server.pid

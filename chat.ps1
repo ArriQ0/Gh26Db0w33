@@ -1,8 +1,15 @@
 # ==============================================================================
-# Offline Code AI - Console Client (100% Offline, PowerShell 5.1 & 7+)
+# Offline Code AI - Console Client & Background Server Manager
+# 100% Offline | PowerShell 5.1 & 7+ | Persistent Background Mode (VS Code ready)
 # ==============================================================================
 param(
-    [switch]$CpuOnly
+    [switch]$Start,
+    [switch]$Stop,
+    [switch]$Status,
+    [switch]$CpuOnly,
+    [switch]$Copy,
+    [Parameter(ValueFromRemainingArguments = $true)]
+    [string[]]$Query
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,13 +20,13 @@ try {
     $OutputEncoding           = New-Object System.Text.UTF8Encoding($false)
 } catch {}
 
-$BaseDir      = $PSScriptRoot
-$BinDir       = Join-Path $BaseDir "bin"
-$ModelsDir    = Join-Path $BaseDir "models"
-$ConfigPath   = Join-Path $BaseDir "config.json"
-$ServerExe    = Join-Path $BinDir  "llama-server.exe"
-$ServerOutLog = Join-Path $BaseDir "server_out.log"
-$ServerErrLog = Join-Path $BaseDir "server_err.log"
+$BaseDir    = $PSScriptRoot
+$BinDir     = Join-Path $BaseDir "bin"
+$ModelsDir  = Join-Path $BaseDir "models"
+$ConfigPath = Join-Path $BaseDir "config.json"
+$ServerExe  = Join-Path $BinDir  "llama-server.exe"
+$ServerLog  = Join-Path $BaseDir "server.log"
+$PidFile    = Join-Path $BaseDir "server.pid"
 
 # --- Konfiguracja domyslna ---
 $DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). Dawaj poprawne, dzialajace i zwiezle rozwiazania bez lania wody. Kazdy fragment kodu umieszczaj w poprawnych blokach Markdown (```jezyk ... ```).'
@@ -55,33 +62,100 @@ if ($CpuOnly) {
 
 $ModelPath = Join-Path $ModelsDir $Cfg["model"]
 
-if (-not (Test-Path -LiteralPath $ServerExe)) {
-    Write-Host "[BLAD] Nie znaleziono silnika: $ServerExe" -ForegroundColor Red
-    Write-Host "Uruchom najpierw install.ps1." -ForegroundColor Yellow
-    exit 1
-}
-
-if (-not (Test-Path -LiteralPath $ModelPath)) {
-    Write-Host "[BLAD] Nie znaleziono modelu: $ModelPath" -ForegroundColor Red
-    Write-Host "Uruchom najpierw install.ps1." -ForegroundColor Yellow
-    exit 1
-}
-
-# --- Funkcje pomocnicze ---
-$script:ServerProc     = $null
-$script:LastReply      = ""
-$script:LastCodeBlocks = @()
-
-function Stop-LlamaServer {
-    if ($null -ne $script:ServerProc) {
-        try {
-            if (-not $script:ServerProc.HasExited) {
-                $script:ServerProc.Kill()
-                $script:ServerProc.WaitForExit(3000) | Out-Null
-            }
-        } catch {}
-        $script:ServerProc = $null
+# --- Obsluga aliasow typu --stop / --start / --status / --copy ---
+if ($Query -and $Query.Count -gt 0) {
+    $filtered = New-Object System.Collections.Generic.List[string]
+    foreach ($arg in $Query) {
+        switch -Regex ($arg) {
+            '^(--stop|/stop)$'       { $Stop    = $true }
+            '^(--start|/start)$'     { $Start   = $true }
+            '^(--status|/status)$'   { $Status  = $true }
+            '^(--cpu|--cpuonly)$'    { $CpuOnly = $true; $Cfg["gpu_layers"] = "0" }
+            '^(--copy|-c)$'          { $Copy    = $true }
+            default                  { $filtered.Add($arg) }
+        }
     }
+    $Query = $filtered.ToArray()
+}
+
+# --- Zarzadzanie serwerem w tle ---
+$script:LastReply      = ""
+$script:LastCodeBlocks = [string[]]@()
+
+function Get-ServerState {
+    if (Test-Path -LiteralPath $PidFile) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($PidFile, [System.Text.Encoding]::UTF8)
+            return ($raw | ConvertFrom-Json)
+        } catch {}
+    }
+    return $null
+}
+
+function Save-ServerState {
+    param(
+        [int]$ProcessId,
+        [int]$Port,
+        [string]$Mode
+    )
+    $obj = @{
+        pid   = $ProcessId
+        port  = $Port
+        mode  = $Mode
+        model = [string]$Cfg["model"]
+    }
+    $json = $obj | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($PidFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Test-ServerHealth {
+    param([int]$Port)
+    try {
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+        return ($resp.StatusCode -eq 200)
+    } catch {
+        return $false
+    }
+}
+
+function Get-RunningServerProcess {
+    # 1. Sprawdz zapisany PID (upewnij sie, ze to nadal llama-server)
+    $state = Get-ServerState
+    if ($state -and $state.pid) {
+        $p = Get-Process -Id ([int]$state.pid) -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -ieq "llama-server") {
+            return $p
+        }
+    }
+
+    # 2. Fallback: szukaj llama-server uruchomionego dokladnie z naszego bin\
+    try {
+        $normExe = $ServerExe.ToLowerInvariant()
+        $cimProcs = Get-CimInstance -ClassName Win32_Process -Filter "Name = 'llama-server.exe'" -ErrorAction SilentlyContinue
+        foreach ($cp in $cimProcs) {
+            if ($cp.ExecutablePath -and $cp.ExecutablePath.ToLowerInvariant() -eq $normExe) {
+                return (Get-Process -Id ([int]$cp.ProcessId) -ErrorAction SilentlyContinue)
+            }
+        }
+    } catch {}
+
+    return $null
+}
+
+function Stop-BackgroundServer {
+    $stopped = $false
+    $proc = Get-RunningServerProcess
+    if ($proc) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+            $stopped = $true
+        } catch {}
+    }
+
+    if (Test-Path -LiteralPath $PidFile) {
+        Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    }
+    return $stopped
 }
 
 function Get-FreePort {
@@ -98,61 +172,188 @@ function Get-FreePort {
     return $PreferredPort
 }
 
-function Start-LlamaServer {
+function Start-DetachedLlamaProcess {
     param(
         [int]$Port,
         [string]$GpuLayers
     )
 
-    $argList = @(
+    $argsParts = @(
         "-m", "`"$ModelPath`"",
         "--host", "127.0.0.1",
         "--port", "$Port",
         "-c", "$($Cfg['ctx_size'])",
-        "-ngl", "$GpuLayers"
+        "-ngl", "$GpuLayers",
+        "--log-file", "`"$ServerLog`""
     )
     if ([int]$Cfg["threads"] -gt 0) {
-        $argList += @("-t", "$($Cfg['threads'])")
+        $argsParts += @("-t", "$($Cfg['threads'])")
     }
 
-    $proc = Start-Process -FilePath $ServerExe `
-        -ArgumentList $argList `
+    $cmdLine = "`"$ServerExe`" " + ($argsParts -join " ")
+
+    # Preferuj Win32_Process.Create: proces przezywa zamkniecie terminala VS Code / PowerShella
+    try {
+        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+        $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine               = $cmdLine
+            CurrentDirectory          = $BinDir
+            ProcessStartupInformation = $startup
+        }
+        if ($res.ReturnValue -eq 0 -and $res.ProcessId) {
+            return [int]$res.ProcessId
+        }
+    } catch {}
+
+    # Fallback: Start-Process (UseShellExecute = true, bez przekierowan potokow)
+    $p = Start-Process -FilePath $ServerExe `
+        -ArgumentList $argsParts `
         -WorkingDirectory $BinDir `
-        -PassThru `
         -WindowStyle Hidden `
-        -RedirectStandardOutput $ServerOutLog `
-        -RedirectStandardError $ServerErrLog
+        -PassThru
+    return [int]$p.Id
+}
 
-    $script:ServerProc = $proc
+function Wait-ServerReady {
+    param(
+        [int]$ProcessId,
+        [int]$Port,
+        [int]$TimeoutSec = 180
+    )
 
-    $healthUrl = "http://127.0.0.1:$Port/health"
-    $deadline = (Get-Date).AddSeconds(180)
+    $deadline  = (Get-Date).AddSeconds($TimeoutSec)
     $spinChars = @("|", "/", "-", "\")
-    $spinIdx = 0
+    $spinIdx   = 0
 
     while ((Get-Date) -lt $deadline) {
-        if ($proc.HasExited) {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+        if (-not $proc -or $proc.HasExited) {
+            Write-Host "`r                                                        `r" -NoNewline
             return $false
         }
-        try {
-            $resp = Invoke-WebRequest -Uri $healthUrl -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-            if ($resp.StatusCode -eq 200) {
-                Write-Host "`r                                                  `r" -NoNewline
-                return $true
-            }
-        } catch {}
+
+        if (Test-ServerHealth -Port $Port) {
+            Write-Host "`r                                                        `r" -NoNewline
+            return $true
+        }
 
         $ch = $spinChars[$spinIdx % $spinChars.Length]
         $spinIdx++
-        Write-Host "`r[$ch] Ladowanie modelu 7B do pamieci..." -NoNewline -ForegroundColor DarkGray
+        Write-Host "`r[$ch] Uruchamiam model 7B w tle (ladowanie do pamieci)..." -NoNewline -ForegroundColor DarkGray
         Start-Sleep -Milliseconds 350
     }
 
     Write-Host ""
-    Stop-LlamaServer
     return $false
 }
 
+function Ensure-BackgroundServer {
+    # 1. Jesli serwer juz dziala w tle, podlacz sie natychmiast
+    $state = Get-ServerState
+    $existingProc = Get-RunningServerProcess
+    if ($existingProc) {
+        $existingPort = if ($state -and $state.port) { [int]$state.port } else { [int]$Cfg["port"] }
+        if (Test-ServerHealth -Port $existingPort) {
+            return @{
+                Port    = $existingPort
+                Mode    = if ($state -and $state.mode) { [string]$state.mode } else { "Tlo" }
+                Reused  = $true
+                Pid     = $existingProc.Id
+            }
+        }
+        # Moze nadal sie laduje w tle - poczekaj chwilke
+        if (Wait-ServerReady -ProcessId $existingProc.Id -Port $existingPort -TimeoutSec 60) {
+            return @{
+                Port    = $existingPort
+                Mode    = if ($state -and $state.mode) { [string]$state.mode } else { "Tlo" }
+                Reused  = $true
+                Pid     = $existingProc.Id
+            }
+        }
+        Stop-BackgroundServer | Out-Null
+    } elseif (Test-ServerHealth -Port ([int]$Cfg["port"])) {
+        return @{
+            Port   = [int]$Cfg["port"]
+            Mode   = "Tlo"
+            Reused = $true
+            Pid    = 0
+        }
+    }
+
+    # 2. Uruchom nowy serwer w tle
+    if (-not (Test-Path -LiteralPath $ServerExe)) {
+        throw "Nie znaleziono silnika: $ServerExe. Uruchom najpierw install.ps1."
+    }
+    if (-not (Test-Path -LiteralPath $ModelPath)) {
+        throw "Nie znaleziono modelu: $ModelPath. Uruchom najpierw install.ps1."
+    }
+
+    $port = Get-FreePort -PreferredPort ([int]$Cfg["port"])
+    $gpuMode = [string]$Cfg["gpu_layers"]
+
+    if (Test-Path -LiteralPath $ServerLog) {
+        Remove-Item -LiteralPath $ServerLog -Force -ErrorAction SilentlyContinue
+    }
+
+    $serverPid = Start-DetachedLlamaProcess -Port $port -GpuLayers $gpuMode
+    $ready = Wait-ServerReady -ProcessId $serverPid -Port $port -TimeoutSec 180
+
+    if (-not $ready -and $gpuMode -ne "0") {
+        Write-Host "[!] Tryb GPU niedostepny lub brak VRAM - przelaczam automatycznie na CPU..." -ForegroundColor Yellow
+        try { Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue } catch {}
+        $gpuMode = "0"
+        $serverPid = Start-DetachedLlamaProcess -Port $port -GpuLayers "0"
+        $ready = Wait-ServerReady -ProcessId $serverPid -Port $port -TimeoutSec 180
+    }
+
+    if (-not $ready) {
+        try { Stop-Process -Id $serverPid -Force -ErrorAction SilentlyContinue } catch {}
+        if (Test-Path -LiteralPath $ServerLog) {
+            Write-Host "--- Ostatnie linie logu (server.log) ---" -ForegroundColor DarkYellow
+            Get-Content -LiteralPath $ServerLog -Tail 20 | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+        }
+        throw "Nie udalo sie uruchomic llama-server.exe."
+    }
+
+    $modeLabel = if ($gpuMode -eq "0") { "CPU" } else { "GPU/Auto" }
+    Save-ServerState -ProcessId $serverPid -Port $port -Mode $modeLabel
+
+    return @{
+        Port   = $port
+        Mode   = $modeLabel
+        Reused = $false
+        Pid    = $serverPid
+    }
+}
+
+# --- Obsluga szybkich trybow: -Stop, -Status, -Start ---
+if ($Stop) {
+    if (Stop-BackgroundServer) {
+        Write-Host "[OK] Zatrzymano lokalny serwer AI w tle i zwolniono pamiec." -ForegroundColor Green
+    } else {
+        Write-Host "[i] Serwer AI nie byl uruchomiony." -ForegroundColor DarkGray
+    }
+    exit 0
+}
+
+if ($Status) {
+    $proc  = Get-RunningServerProcess
+    $state = Get-ServerState
+    if ($proc) {
+        $port  = if ($state -and $state.port) { [int]$state.port } else { [int]$Cfg["port"] }
+        $mode  = if ($state -and $state.mode) { [string]$state.mode } else { "?" }
+        $ramGB = [math]::Round($proc.WorkingSet64 / 1GB, 2)
+        $ok    = Test-ServerHealth -Port $port
+        $hp    = if ($ok) { "GOTOWY" } else { "LADOWANIE..." }
+        Write-Host "[OK] Serwer AI dziala w tle ($hp)" -ForegroundColor Green
+        Write-Host "     PID: $($proc.Id) | Port: 127.0.0.1:$port | Tryb: $mode | RAM: $ramGB GB" -ForegroundColor Gray
+    } else {
+        Write-Host "[i] Serwer AI nie dziala w tle. Uruchom go przez: ai lub ai -Start" -ForegroundColor Yellow
+    }
+    exit 0
+}
+
+# --- Funkcje formatowania, wycinania kodu i streamingu ---
 function Extract-CodeBlocks {
     param([string]$Markdown)
 
@@ -186,7 +387,6 @@ function Extract-CodeBlocks {
         }
     }
 
-    # Obsluga niedomknietego bloku (np. po osiagnieciu max_tokens)
     if ($inCode -and $current.Count -gt 0) {
         $blocks.Add(($current -join "`r`n"))
     }
@@ -419,217 +619,235 @@ function Show-Help {
     Write-Host "  /m                      - tryb wieloliniowy (zakoncz linia: /end)" -ForegroundColor Gray
     Write-Host "  /clear                  - czysci historie rozmowy" -ForegroundColor Gray
     Write-Host "  /help                   - wyswietla ta pomoc" -ForegroundColor Gray
-    Write-Host "  /exit (lub /q)          - zamyka program i zatrzymuje model" -ForegroundColor Gray
+    Write-Host "  /exit (lub /q)          - zamyka czat (model ZOSTAJACY w tle!)" -ForegroundColor Gray
+    Write-Host "  /stop                   - zamyka czat I zatrzymuje model w tle (zwalnia RAM)" -ForegroundColor Gray
     Write-Host ""
 }
 
-# Sprzatanie przy zamknieciu PowerShella
-$exitEvent = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
-    Stop-LlamaServer
+# --- Upewnij sie, ze serwer dziala w tle ---
+$srv = Ensure-BackgroundServer
+$Port = [int]$srv.Port
+
+# Tryb tylko startu w tle (ai -Start lub start-bg.bat)
+if ($Start) {
+    if ($srv.Reused) {
+        Write-Host "[OK] Model 7B juz dziala w tle (127.0.0.1:$Port, $($srv.Mode))." -ForegroundColor Green
+    } else {
+        Write-Host "[OK] Model 7B uruchomiony w tle (127.0.0.1:$Port, $($srv.Mode))." -ForegroundColor Green
+    }
+    Write-Host "     W dowolnej konsoli (np. VS Code) wpisz: ai" -ForegroundColor Gray
+    Write-Host "     Aby zatrzymac i zwolnic pamiec:        ai -Stop" -ForegroundColor DarkGray
+    exit 0
 }
 
-try {
-    $Port = Get-FreePort -PreferredPort ([int]$Cfg["port"])
-    $gpuMode = [string]$Cfg["gpu_layers"]
+# Tryb szybkiego pojedynczego pytania z terminala: ai "jak zrobic X w pythonie?"
+if ($Query -and $Query.Count -gt 0) {
+    $singleQuestion = ($Query -join " ").Trim()
+    if (-not [string]::IsNullOrEmpty($singleQuestion)) {
+        $Messages = New-Object System.Collections.Generic.List[object]
+        $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
+        $Messages.Add(@{ role = "user";   content = $singleQuestion })
 
-    Write-Host "==========================================================" -ForegroundColor DarkCyan
-    Write-Host "  Offline Code AI  |  Model: $($Cfg['model'])" -ForegroundColor White
-    Write-Host "  Tryb: 100% OFFLINE (localhost:$Port)" -ForegroundColor DarkGray
-    Write-Host "==========================================================" -ForegroundColor DarkCyan
-
-    $started = Start-LlamaServer -Port $Port -GpuLayers $gpuMode
-
-    if (-not $started -and $gpuMode -ne "0") {
-        Write-Host "[!] Tryb GPU niedostepny lub brak VRAM - przelaczam automatycznie na CPU..." -ForegroundColor Yellow
-        Stop-LlamaServer
-        $gpuMode = "0"
-        $started = Start-LlamaServer -Port $Port -GpuLayers "0"
-    }
-
-    if (-not $started) {
-        Write-Host "[BLAD] Nie udalo sie uruchomic llama-server.exe." -ForegroundColor Red
-        if (Test-Path -LiteralPath $ServerErrLog) {
-            Write-Host "--- Ostatnie linie logu (server_err.log) ---" -ForegroundColor DarkYellow
-            Get-Content -LiteralPath $ServerErrLog -Tail 20 | ForEach-Object { Write-Host $_ -ForegroundColor DarkGray }
+        $reply = Invoke-ChatStream -Port $Port -Messages $Messages
+        if ($Copy -and -not [string]::IsNullOrEmpty($reply)) {
+            $blocks = Extract-CodeBlocks -Markdown $reply
+            $toCopy = if ($blocks.Count -gt 0) { $blocks[-1] } else { $reply }
+            if (Copy-ToClipboardSafe -Text $toCopy) {
+                $what = if ($blocks.Count -gt 0) { "ostatni blok kodu" } else { "odpowiedz" }
+                Write-Host "[OK] Skopiowano $what do schowka." -ForegroundColor Green
+            }
         }
-        exit 1
+        exit 0
+    }
+}
+
+# --- Tryb pelnego czatu interaktywnego ---
+$statusMsg = if ($srv.Reused) {
+    "[OK] Polaczono natychmiast z serwerem w tle ($($srv.Mode), localhost:$Port)."
+} else {
+    "[OK] Model 7B uruchomiony w tle ($($srv.Mode), localhost:$Port)."
+}
+
+Write-Host "==========================================================" -ForegroundColor DarkCyan
+Write-Host "  Offline Code AI  |  Model: $($Cfg['model'])" -ForegroundColor White
+Write-Host "  $statusMsg" -ForegroundColor Green
+Write-Host "==========================================================" -ForegroundColor DarkCyan
+Write-Host "  /copy (kod) | /paste (schowek) | /file | /exit (zostaje w tle) | /stop (wylacza)" -ForegroundColor DarkGray
+Write-Host ""
+
+$Messages = New-Object System.Collections.Generic.List[object]
+$Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
+
+$stopOnExit = $false
+
+while ($true) {
+    Write-Host "Ty> " -NoNewline -ForegroundColor Green
+    $userInput = Read-Host
+
+    if ($null -eq $userInput) { break }
+    $trimmed = $userInput.Trim()
+    if ([string]::IsNullOrEmpty($trimmed)) { continue }
+
+    if ($trimmed -ieq "/exit" -or $trimmed -ieq "/q" -or $trimmed -ieq "exit") {
+        break
     }
 
-    $modeLabel = if ($gpuMode -eq "0") { "CPU" } else { "GPU/Auto" }
-    Write-Host "[OK] Model gotowy ($modeLabel). Wpisz pytanie lub /help." -ForegroundColor Green
-    Write-Host "     Kopiowanie kodu: /copy | Z schowka: /paste | Z pliku: /file | Wyjscie: /exit" -ForegroundColor DarkGray
+    if ($trimmed -ieq "/stop") {
+        $stopOnExit = $true
+        break
+    }
+
+    if ($trimmed -ieq "/help" -or $trimmed -ieq "/?") {
+        Show-Help
+        continue
+    }
+
+    if ($trimmed -ieq "/clear") {
+        $Messages.Clear()
+        $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
+        $script:LastReply = ""
+        $script:LastCodeBlocks = [string[]]@()
+        Write-Host "[OK] Historia rozmowy wyczyszczona." -ForegroundColor Yellow
+        continue
+    }
+
+    if ($trimmed -ieq "/copy all" -or $trimmed -ieq "/ca") {
+        if ([string]::IsNullOrEmpty($script:LastReply)) {
+            Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
+        } elseif (Copy-ToClipboardSafe -Text $script:LastReply) {
+            Write-Host "[OK] Skopiowano cala ostatnia odpowiedz do schowka." -ForegroundColor Green
+        } else {
+            Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
+        }
+        continue
+    }
+
+    if ($trimmed -match '^/(copy|c)(?:\s+(\d+))?$') {
+        if ([string]::IsNullOrEmpty($script:LastReply)) {
+            Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
+            continue
+        }
+
+        if ($script:LastCodeBlocks.Count -eq 0) {
+            if (Copy-ToClipboardSafe -Text $script:LastReply) {
+                Write-Host "[OK] Brak wydzielonego bloku kodu - skopiowano cala odpowiedz do schowka." -ForegroundColor Green
+            }
+            continue
+        }
+
+        $idx = $script:LastCodeBlocks.Count
+        if ($Matches[2]) {
+            $idx = [int]$Matches[2]
+        }
+
+        if ($idx -lt 1 -or $idx -gt $script:LastCodeBlocks.Count) {
+            Write-Host "[!] Podaj numer od 1 do $($script:LastCodeBlocks.Count)." -ForegroundColor Yellow
+            continue
+        }
+
+        $codeText = $script:LastCodeBlocks[$idx - 1]
+        if (Copy-ToClipboardSafe -Text $codeText) {
+            $lineCount = ($codeText -split "`r?`n").Count
+            Write-Host "[OK] Skopiowano blok kodu #$idx do schowka ($lineCount linii)." -ForegroundColor Green
+        } else {
+            Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
+        }
+        continue
+    }
+
+    $promptToSend = $trimmed
+
+    if ($trimmed -match '^/(paste|p)(?:\s+(.*))?$') {
+        $clip = ""
+        try { $clip = Get-Clipboard -Raw } catch {}
+        if ([string]::IsNullOrWhiteSpace($clip)) {
+            Write-Host "[!] Schowek jest pusty." -ForegroundColor Yellow
+            continue
+        }
+        $question = if ($Matches[2]) { $Matches[2].Trim() } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
+        $clipLines = ($clip -split "`r?`n").Count
+        Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
+        $fence = '```'
+        $promptToSend = "$question`n`n$fence`n$clip`n$fence"
+    }
+    elseif ($trimmed -match '^/(file|f)\s+(?:"([^"]+)"|(\S+))(?:\s+(.*))?$') {
+        $filePath = if ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+        $question = if ($Matches[4]) { $Matches[4].Trim() } else { "Przeanalizuj ten plik z kodem, wyjasnij jak dziala i wskaz ewentualne bledy:" }
+
+        if (-not (Test-Path -LiteralPath $filePath)) {
+            Write-Host "[!] Nie znaleziono pliku: $filePath" -ForegroundColor Yellow
+            continue
+        }
+
+        $fileInfo = Get-Item -LiteralPath $filePath
+        if ($fileInfo.Length -gt 40000) {
+            Write-Host "[!] Plik jest duzy ($([math]::Round($fileInfo.Length / 1KB, 1)) KB) - moze przekroczyc okno kontekstu." -ForegroundColor Yellow
+        }
+
+        $fileContent = [System.IO.File]::ReadAllText($fileInfo.FullName, [System.Text.Encoding]::UTF8)
+        $lang = Get-LanguageFromExtension -Path $fileInfo.FullName
+        Write-Host "[i] Dolaczono plik: $($fileInfo.Name) ($([math]::Round($fileInfo.Length / 1KB, 1)) KB)" -ForegroundColor DarkGray
+        $fence = '```'
+        $promptToSend = "$question`n`nPlik: $($fileInfo.Name)`n$fence$lang`n$fileContent`n$fence"
+    }
+    elseif ($trimmed -ieq "/m") {
+        Write-Host "Tryb wieloliniowy - wklej kod/pytanie, a na koncu wpisz w nowej linii /end (lub /cancel):" -ForegroundColor DarkGray
+        $mlLines = New-Object System.Collections.Generic.List[string]
+        $cancelled = $false
+        while ($true) {
+            $ml = Read-Host
+            if ($null -eq $ml -or $ml.Trim() -ieq "/cancel") {
+                $cancelled = $true
+                break
+            }
+            if ($ml.Trim() -ieq "/end") {
+                break
+            }
+            $mlLines.Add($ml)
+        }
+        if ($cancelled -or $mlLines.Count -eq 0) {
+            Write-Host "[i] Anulowano." -ForegroundColor DarkGray
+            continue
+        }
+        $promptToSend = ($mlLines -join "`n")
+    }
+
+    $Messages.Add(@{ role = "user"; content = $promptToSend })
+
+    while ($Messages.Count -gt 25) {
+        $Messages.RemoveAt(1)
+    }
+
     Write-Host ""
+    Write-Host "AI>" -ForegroundColor Cyan
+    try {
+        $reply = Invoke-ChatStream -Port $Port -Messages $Messages
+        if (-not [string]::IsNullOrEmpty($reply)) {
+            $Messages.Add(@{ role = "assistant"; content = $reply })
+            $script:LastReply = $reply
+            $script:LastCodeBlocks = Extract-CodeBlocks -Markdown $reply
 
-    $Messages = New-Object System.Collections.Generic.List[object]
-    $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
-
-    while ($true) {
-        Write-Host "Ty> " -NoNewline -ForegroundColor Green
-        $userInput = Read-Host
-
-        if ($null -eq $userInput) { break }
-        $trimmed = $userInput.Trim()
-        if ([string]::IsNullOrEmpty($trimmed)) { continue }
-
-        # --- Komendy specjalne ---
-        if ($trimmed -ieq "/exit" -or $trimmed -ieq "/q" -or $trimmed -ieq "exit") {
-            break
-        }
-
-        if ($trimmed -ieq "/help" -or $trimmed -ieq "/?") {
-            Show-Help
-            continue
-        }
-
-        if ($trimmed -ieq "/clear") {
-            $Messages.Clear()
-            $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
-            $script:LastReply = ""
-            $script:LastCodeBlocks = @()
-            Write-Host "[OK] Historia rozmowy wyczyszczona." -ForegroundColor Yellow
-            continue
-        }
-
-        if ($trimmed -ieq "/copy all" -or $trimmed -ieq "/ca") {
-            if ([string]::IsNullOrEmpty($script:LastReply)) {
-                Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
-            } elseif (Copy-ToClipboardSafe -Text $script:LastReply) {
-                Write-Host "[OK] Skopiowano cala ostatnia odpowiedz do schowka." -ForegroundColor Green
-            } else {
-                Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
-            }
-            continue
-        }
-
-        if ($trimmed -match '^/(copy|c)(?:\s+(\d+))?$') {
-            if ([string]::IsNullOrEmpty($script:LastReply)) {
-                Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
-                continue
-            }
-
-            if ($script:LastCodeBlocks.Count -eq 0) {
-                if (Copy-ToClipboardSafe -Text $script:LastReply) {
-                    Write-Host "[OK] Brak wydzielonego bloku kodu - skopiowano cala odpowiedz do schowka." -ForegroundColor Green
-                }
-                continue
-            }
-
-            $idx = $script:LastCodeBlocks.Count
-            if ($Matches[2]) {
-                $idx = [int]$Matches[2]
-            }
-
-            if ($idx -lt 1 -or $idx -gt $script:LastCodeBlocks.Count) {
-                Write-Host "[!] Podaj numer od 1 do $($script:LastCodeBlocks.Count)." -ForegroundColor Yellow
-                continue
-            }
-
-            $codeText = $script:LastCodeBlocks[$idx - 1]
-            if (Copy-ToClipboardSafe -Text $codeText) {
-                $lineCount = ($codeText -split "`r?`n").Count
-                Write-Host "[OK] Skopiowano blok kodu #$idx do schowka ($lineCount linii)." -ForegroundColor Green
-            } else {
-                Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
-            }
-            continue
-        }
-
-        $promptToSend = $trimmed
-
-        if ($trimmed -match '^/(paste|p)(?:\s+(.*))?$') {
-            $clip = ""
-            try { $clip = Get-Clipboard -Raw } catch {}
-            if ([string]::IsNullOrWhiteSpace($clip)) {
-                Write-Host "[!] Schowek jest pusty." -ForegroundColor Yellow
-                continue
-            }
-            $question = if ($Matches[2]) { $Matches[2].Trim() } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
-            $clipLines = ($clip -split "`r?`n").Count
-            Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
-            $fence = '```'
-            $promptToSend = "$question`n`n$fence`n$clip`n$fence"
-        }
-        elseif ($trimmed -match '^/(file|f)\s+(?:"([^"]+)"|(\S+))(?:\s+(.*))?$') {
-            $filePath = if ($Matches[2]) { $Matches[2] } else { $Matches[3] }
-            $question = if ($Matches[4]) { $Matches[4].Trim() } else { "Przeanalizuj ten plik z kodem, wyjasnij jak dziala i wskaz ewentualne bledy:" }
-
-            if (-not (Test-Path -LiteralPath $filePath)) {
-                Write-Host "[!] Nie znaleziono pliku: $filePath" -ForegroundColor Yellow
-                continue
-            }
-
-            $fileInfo = Get-Item -LiteralPath $filePath
-            if ($fileInfo.Length -gt 40000) {
-                Write-Host "[!] Plik jest duzy ($([math]::Round($fileInfo.Length / 1KB, 1)) KB) - moze przekroczyc okno kontekstu." -ForegroundColor Yellow
-            }
-
-            $fileContent = [System.IO.File]::ReadAllText($fileInfo.FullName, [System.Text.Encoding]::UTF8)
-            $lang = Get-LanguageFromExtension -Path $fileInfo.FullName
-            Write-Host "[i] Dolaczono plik: $($fileInfo.Name) ($([math]::Round($fileInfo.Length / 1KB, 1)) KB)" -ForegroundColor DarkGray
-            $fence = '```'
-            $promptToSend = "$question`n`nPlik: $($fileInfo.Name)`n$fence$lang`n$fileContent`n$fence"
-        }
-        elseif ($trimmed -ieq "/m") {
-            Write-Host "Tryb wieloliniowy - wklej kod/pytanie, a na koncu wpisz w nowej linii /end (lub /cancel):" -ForegroundColor DarkGray
-            $mlLines = New-Object System.Collections.Generic.List[string]
-            $cancelled = $false
-            while ($true) {
-                $ml = Read-Host
-                if ($null -eq $ml -or $ml.Trim() -ieq "/cancel") {
-                    $cancelled = $true
-                    break
-                }
-                if ($ml.Trim() -ieq "/end") {
-                    break
-                }
-                $mlLines.Add($ml)
-            }
-            if ($cancelled -or $mlLines.Count -eq 0) {
-                Write-Host "[i] Anulowano." -ForegroundColor DarkGray
-                continue
-            }
-            $promptToSend = ($mlLines -join "`n")
-        }
-
-        # --- Wyslanie do lokalnego modelu ---
-        $Messages.Add(@{ role = "user"; content = $promptToSend })
-
-        # Przycinanie zbyt dlugiej historii (zachowaj system + ostatnie 24 wiadomosci)
-        while ($Messages.Count -gt 25) {
-            $Messages.RemoveAt(1)
-        }
-
-        Write-Host ""
-        Write-Host "AI>" -ForegroundColor Cyan
-        try {
-            $reply = Invoke-ChatStream -Port $Port -Messages $Messages
-            if (-not [string]::IsNullOrEmpty($reply)) {
-                $Messages.Add(@{ role = "assistant"; content = $reply })
-                $script:LastReply = $reply
-                $script:LastCodeBlocks = Extract-CodeBlocks -Markdown $reply
-
-                Write-Host ""
-                if ($script:LastCodeBlocks.Count -eq 1) {
-                    Write-Host "  [Kod #1 gotowy -> wpisz /copy aby skopiowac do schowka]" -ForegroundColor DarkGray
-                } elseif ($script:LastCodeBlocks.Count -gt 1) {
-                    Write-Host "  [Znaleziono $($script:LastCodeBlocks.Count) bloki kodu -> /copy (ostatni), /copy 1..$($script:LastCodeBlocks.Count), /copy all]" -ForegroundColor DarkGray
-                }
-            }
-        } catch {
-            # Cofnij ostatnie pytanie z historii przy bledzie zapytania
-            if ($Messages.Count -gt 1) {
-                $Messages.RemoveAt($Messages.Count - 1)
-            }
             Write-Host ""
-            Write-Host "[BLAD] Nie udalo sie uzyskac odpowiedzi: $($_.Exception.Message)" -ForegroundColor Red
-            Write-Host "       Jesli rozmowa byla bardzo dluga, sprobuj wpisac /clear." -ForegroundColor Yellow
+            if ($script:LastCodeBlocks.Count -eq 1) {
+                Write-Host "  [Kod #1 gotowy -> wpisz /copy aby skopiowac do schowka]" -ForegroundColor DarkGray
+            } elseif ($script:LastCodeBlocks.Count -gt 1) {
+                Write-Host "  [Znaleziono $($script:LastCodeBlocks.Count) bloki kodu -> /copy (ostatni), /copy 1..$($script:LastCodeBlocks.Count), /copy all]" -ForegroundColor DarkGray
+            }
+        }
+    } catch {
+        if ($Messages.Count -gt 1) {
+            $Messages.RemoveAt($Messages.Count - 1)
         }
         Write-Host ""
+        Write-Host "[BLAD] Nie udalo sie uzyskac odpowiedzi: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "       Jesli serwer w tle przestal odpowiadac, wpisz /stop i uruchom ponownie." -ForegroundColor Yellow
     }
-} finally {
-    Write-Host "Zamykanie lokalnego serwera AI..." -ForegroundColor DarkGray
-    Stop-LlamaServer
-    if ($exitEvent) {
-        Unregister-Event -SourceIdentifier PowerShell.Exiting -ErrorAction SilentlyContinue
-    }
+    Write-Host ""
+}
+
+if ($stopOnExit) {
+    Stop-BackgroundServer | Out-Null
+    Write-Host "[OK] Czat zamkniety i serwer AI w tle zostal zatrzymany." -ForegroundColor Yellow
+} else {
+    Write-Host "[i] Czat zamkniety. Model nadal dziala w tle (otworz ponownie: ai | wylacz: ai -Stop)." -ForegroundColor DarkGray
 }
