@@ -8,6 +8,9 @@ param(
     [switch]$Status,
     [switch]$CpuOnly,
     [switch]$Copy,
+    [switch]$Paste,
+    [Alias("Img")]
+    [string[]]$Image,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Query
 )
@@ -24,14 +27,15 @@ $BaseDir    = $PSScriptRoot
 $ConfigPath = Join-Path $BaseDir "config.json"
 
 # --- Konfiguracja domyslna ---
-$DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). ZASADA OBOWIAZKOWA: NIGDY nie pisz zadnych komentarzy w kodzie - zadnych #, //, /* */, <!-- -->, docstringow ani wyjasnien wewnatrz kodu. Zawsze generuj wylacznie czysty, poprawny, dzialajacy kod bez ani jednego komentarza. Kazdy fragment kodu umieszczaj w poprawnym bloku Markdown (```jezyk ... ```). Odpowiadaj krotko i konkretnie.'
+$DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym i multimodalnym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). Dokladnie analizuj tekst, kod oraz zalaczone zdjecia i zrzuty ekranu. ZASADA OBOWIAZKOWA: NIGDY nie pisz zadnych komentarzy w kodzie - zadnych #, //, /* */, <!-- -->, docstringow ani wyjasnien wewnatrz kodu. Zawsze generuj wylacznie czysty, poprawny, dzialajacy kod bez ani jednego komentarza. Kazdy fragment kodu umieszczaj w poprawnym bloku Markdown (```jezyk ... ```). Odpowiadaj krotko i konkretnie.'
 
 $Cfg = [ordered]@{
-    model         = "qwen2.5-coder:7b-instruct-q3_K_M"
+    model         = "qwen3-vl:8b"
     host          = "http://127.0.0.1:11434"
     ctx_size      = 8192
     temperature   = 0.2
     max_tokens    = 2048
+    max_image_dim = 1600
     keep_alive    = "30m"
     system_prompt = $DefaultSystemPrompt
 }
@@ -40,7 +44,7 @@ if (Test-Path -LiteralPath $ConfigPath) {
     try {
         $rawCfg = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
         $parsed = $rawCfg | ConvertFrom-Json
-        foreach ($key in @("model", "host", "ctx_size", "temperature", "max_tokens", "keep_alive", "system_prompt")) {
+        foreach ($key in @("model", "host", "ctx_size", "temperature", "max_tokens", "max_image_dim", "keep_alive", "system_prompt")) {
             if ($null -ne $parsed.$key) {
                 $Cfg[$key] = $parsed.$key
             }
@@ -50,24 +54,40 @@ if (Test-Path -LiteralPath $ConfigPath) {
     }
 }
 
-$OllamaHost = ([string]$Cfg["host"]).TrimEnd("/")
-$ModelName  = [string]$Cfg["model"]
+$OllamaHost  = ([string]$Cfg["host"]).TrimEnd("/")
+$ModelName   = [string]$Cfg["model"]
+$MaxImageDim = [int]$Cfg["max_image_dim"]
+if ($MaxImageDim -lt 256) { $MaxImageDim = 1600 }
 
-# --- Obsluga aliasow typu --stop / --start / --status / --copy ---
+# --- Obsluga aliasow typu --stop / --start / --status / --copy / --paste / --image ---
+$ImageList = New-Object System.Collections.Generic.List[string]
+if ($Image) {
+    foreach ($imgArg in $Image) {
+        if (-not [string]::IsNullOrWhiteSpace($imgArg)) { $ImageList.Add($imgArg) }
+    }
+}
 if ($Query -and $Query.Count -gt 0) {
     $filtered = New-Object System.Collections.Generic.List[string]
-    foreach ($arg in $Query) {
+    for ($qi = 0; $qi -lt $Query.Count; $qi++) {
+        $arg = $Query[$qi]
+        if ($arg -match '^(--image|--img)$' -and ($qi + 1) -lt $Query.Count) {
+            $qi++
+            $ImageList.Add($Query[$qi])
+            continue
+        }
         switch -Regex ($arg) {
-            '^(--stop|/stop)$'     { $Stop    = $true }
-            '^(--start|/start)$'   { $Start   = $true }
-            '^(--status|/status)$' { $Status  = $true }
-            '^(--cpu|--cpuonly)$'  { $CpuOnly = $true }
-            '^(--copy|-c)$'        { $Copy    = $true }
-            default                { $filtered.Add($arg) }
+            '^(--stop|/stop)$'          { $Stop    = $true }
+            '^(--start|/start)$'        { $Start   = $true }
+            '^(--status|/status)$'      { $Status  = $true }
+            '^(--cpu|--cpuonly)$'       { $CpuOnly = $true }
+            '^(--copy|-c)$'             { $Copy    = $true }
+            '^(--paste|--imgclip|-p)$'  { $Paste   = $true }
+            default                     { $filtered.Add($arg) }
         }
     }
     $Query = $filtered.ToArray()
 }
+$Image = $ImageList.ToArray()
 
 # --- Funkcje polaczenia z oficjalna usluga Ollama ---
 $script:LastReply      = ""
@@ -257,6 +277,177 @@ if ($Status) {
 }
 
 # --- Funkcje formatowania, wycinania kodu i streamingu ---
+$script:DrawingLoaded = $false
+$script:SupportedImageExts = @(".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
+
+function Initialize-DrawingAssemblies {
+    if (-not $script:DrawingLoaded) {
+        Add-Type -AssemblyName System.Drawing
+        Add-Type -AssemblyName System.Windows.Forms
+        $script:DrawingLoaded = $true
+    }
+}
+
+function Convert-BitmapToBase64 {
+    param(
+        [Parameter(Mandatory = $true)][System.Drawing.Image]$ImageObj,
+        [int]$MaxDim = 1600
+    )
+
+    $srcW = $ImageObj.Width
+    $srcH = $ImageObj.Height
+    $outW = $srcW
+    $outH = $srcH
+    $targetBmp = $null
+    $ms = New-Object System.IO.MemoryStream
+
+    try {
+        if ($MaxDim -gt 0 -and ($srcW -gt $MaxDim -or $srcH -gt $MaxDim)) {
+            $scale = [Math]::Min(($MaxDim / [double]$srcW), ($MaxDim / [double]$srcH))
+            $outW  = [Math]::Max(1, [int][Math]::Round($srcW * $scale))
+            $outH  = [Math]::Max(1, [int][Math]::Round($srcH * $scale))
+            $targetBmp = New-Object System.Drawing.Bitmap($outW, $outH)
+            $gfx = [System.Drawing.Graphics]::FromImage($targetBmp)
+            try {
+                $gfx.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $gfx.SmoothingMode     = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+                $gfx.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                $gfx.DrawImage($ImageObj, 0, 0, $outW, $outH)
+            } finally {
+                $gfx.Dispose()
+            }
+            $targetBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        } else {
+            $ImageObj.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+        }
+
+        $bytes = $ms.ToArray()
+        return @{
+            Base64  = [Convert]::ToBase64String($bytes)
+            Width   = $outW
+            Height  = $outH
+            SizeKB  = [math]::Round($bytes.Length / 1KB, 1)
+            Resized = ($outW -ne $srcW -or $outH -ne $srcH)
+            OrigDim = "${srcW}x${srcH}"
+        }
+    } finally {
+        if ($null -ne $targetBmp) { $targetBmp.Dispose() }
+        $ms.Dispose()
+    }
+}
+
+function Convert-ImageFileToBase64 {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [int]$MaxDim = 1600
+    )
+
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        throw "Nie znaleziono pliku obrazu: $FilePath"
+    }
+
+    $fileInfo = Get-Item -LiteralPath $FilePath
+    $ext = $fileInfo.Extension.ToLowerInvariant()
+    if ($script:SupportedImageExts -notcontains $ext) {
+        throw "Nieobslugiwany format obrazu '$ext'. Obslugiwane: $($script:SupportedImageExts -join ', ')"
+    }
+
+    $rawBytes = [System.IO.File]::ReadAllBytes($fileInfo.FullName)
+    if ($rawBytes.Length -eq 0) {
+        throw "Plik obrazu jest pusty: $FilePath"
+    }
+
+    # WebP przekazujemy bezposrednio do Ollamy (System.Drawing w PS 5.1 nie dekoduje WebP)
+    if ($ext -eq ".webp") {
+        return @{
+            Base64  = [Convert]::ToBase64String($rawBytes)
+            Width   = 0
+            Height  = 0
+            SizeKB  = [math]::Round($rawBytes.Length / 1KB, 1)
+            Resized = $false
+            Label   = $fileInfo.Name
+        }
+    }
+
+    Initialize-DrawingAssemblies
+    $inMs = New-Object System.IO.MemoryStream(,$rawBytes)
+    $imgObj = $null
+    try {
+        $imgObj = [System.Drawing.Image]::FromStream($inMs)
+        $res = Convert-BitmapToBase64 -ImageObj $imgObj -MaxDim $MaxDim
+        $res["Label"] = $fileInfo.Name
+        return $res
+    } finally {
+        if ($null -ne $imgObj) { $imgObj.Dispose() }
+        $inMs.Dispose()
+    }
+}
+
+function Get-ClipboardImages {
+    param([int]$MaxDim = 1600)
+
+    $results = New-Object System.Collections.Generic.List[object]
+    try {
+        Initialize-DrawingAssemblies
+
+        # 1. Zrzut ekranu (Win+Shift+S, PrintScreen, Kopiuj obraz)
+        if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+            $clipImg = [System.Windows.Forms.Clipboard]::GetImage()
+            if ($null -ne $clipImg) {
+                try {
+                    $encoded = Convert-BitmapToBase64 -ImageObj $clipImg -MaxDim $MaxDim
+                    $encoded["Label"] = "schowek (zrzut ekranu)"
+                    $results.Add($encoded)
+                    return ,($results.ToArray())
+                } finally {
+                    $clipImg.Dispose()
+                }
+            }
+        }
+
+        # 2. Pliki obrazow skopiowane przez Ctrl+C w Eksploratorze Windows
+        if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+            $dropFiles = [System.Windows.Forms.Clipboard]::GetFileDropList()
+            foreach ($df in $dropFiles) {
+                if (Test-Path -LiteralPath $df -PathType Leaf) {
+                    $ext = [System.IO.Path]::GetExtension($df).ToLowerInvariant()
+                    if ($script:SupportedImageExts -contains $ext) {
+                        $encoded = Convert-ImageFileToBase64 -FilePath $df -MaxDim $MaxDim
+                        $results.Add($encoded)
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    return ,($results.ToArray())
+}
+
+function Format-ImageInfo {
+    param([hashtable]$ImgInfo)
+    $dimPart = if ($ImgInfo.Width -gt 0 -and $ImgInfo.Height -gt 0) {
+        if ($ImgInfo.Resized) { "$($ImgInfo.OrigDim)->$($ImgInfo.Width)x$($ImgInfo.Height), " } else { "$($ImgInfo.Width)x$($ImgInfo.Height), " }
+    } else { "" }
+    return "$($ImgInfo.Label) (${dimPart}$($ImgInfo.SizeKB) KB)"
+}
+
+function Prune-OldImagesFromHistory {
+    param(
+        [System.Collections.Generic.List[object]]$Messages,
+        [int]$KeepRecentImageTurns = 2
+    )
+    $seen = 0
+    for ($i = $Messages.Count - 1; $i -ge 1; $i--) {
+        $msg = $Messages[$i]
+        if ($msg.ContainsKey("images")) {
+            $seen++
+            if ($seen -gt $KeepRecentImageTurns) {
+                $msg.Remove("images")
+            }
+        }
+    }
+}
+
 function Extract-CodeBlocks {
     param([string]$Markdown)
 
@@ -617,6 +808,9 @@ function Resolve-SlashCommand {
         "p"         = "paste"
         "file"      = "file"
         "f"         = "file"
+        "img"       = "img"
+        "i"         = "img"
+        "image"     = "img"
         "m"         = "multiline"
         "multi"     = "multiline"
         "multiline" = "multiline"
@@ -643,6 +837,8 @@ function Resolve-SlashCommand {
         @{ Name = "copyall";   Command = "copyall";   Auto = $true }
         @{ Name = "paste";     Command = "paste";     Auto = $true }
         @{ Name = "file";      Command = "file";      Auto = $true }
+        @{ Name = "img";       Command = "img";       Auto = $true }
+        @{ Name = "image";     Command = "img";       Auto = $true }
         @{ Name = "help";      Command = "help";      Auto = $true }
         @{ Name = "multiline"; Command = "multiline"; Auto = $true }
         @{ Name = "clear";     Command = "clear";     Auto = $false }
@@ -664,7 +860,7 @@ function Resolve-SlashCommand {
 
     $best   = $scored[0]
     $second = $scored[1]
-    $isUnique = ($best.Dist -lt $second.Dist)
+    $isUnique = ($best.Dist -lt $second.Dist) -or ($best.Command -eq $second.Command)
     $autoMaxDist = if ($best.Name.Length -ge 5 -and $rawToken.Length -ge 4) { 2 } else { 1 }
 
     if ($rawToken.Length -ge 2 -and $best.Auto -and $isUnique -and $best.Dist -le $autoMaxDist) {
@@ -696,16 +892,17 @@ function Resolve-SlashCommand {
 function Show-Help {
     Write-Host ""
     Write-Host "Dostepne komendy:" -ForegroundColor Cyan
-    Write-Host "  /copy (lub /c)          - kopiuje ostatni blok kodu do schowka" -ForegroundColor Gray
-    Write-Host "  /copy <N>               - kopiuje N-ty blok kodu z ostatniej odpowiedzi" -ForegroundColor Gray
-    Write-Host "  /copy all (lub /ca)     - kopiuje cala ostatnia odpowiedz do schowka" -ForegroundColor Gray
-    Write-Host "  /paste [pytanie] (/p)   - wysyla kod ze schowka razem z pytaniem" -ForegroundColor Gray
-    Write-Host "  /file <plik> [pyt] (/f) - wysyla zawartosc pliku z kodem + pytanie" -ForegroundColor Gray
-    Write-Host "  /m                      - tryb wieloliniowy (zakoncz linia: /end)" -ForegroundColor Gray
-    Write-Host "  /clear                  - czysci historie rozmowy" -ForegroundColor Gray
-    Write-Host "  /help                   - wyswietla ta pomoc" -ForegroundColor Gray
-    Write-Host "  /exit (lub /q)          - zamyka czat (model ZOSTAJACY w pamieci przez $($Cfg['keep_alive']))" -ForegroundColor Gray
-    Write-Host "  /stop                   - zamyka czat I wyladowuje model z pamieci RAM/VRAM" -ForegroundColor Gray
+    Write-Host "  /copy (lub /c)            - kopiuje ostatni blok kodu do schowka" -ForegroundColor Gray
+    Write-Host "  /copy <N>                 - kopiuje N-ty blok kodu z ostatniej odpowiedzi" -ForegroundColor Gray
+    Write-Host "  /copy all (lub /ca)       - kopiuje cala ostatnia odpowiedz do schowka" -ForegroundColor Gray
+    Write-Host "  /img [plik] [pyt] (/i)    - wysyla zdjecie z dysku lub screen ze schowka (Win+Shift+S)" -ForegroundColor Gray
+    Write-Host "  /paste [pytanie] (/p)     - wysyla screen/obraz LUB kod ze schowka razem z pytaniem" -ForegroundColor Gray
+    Write-Host "  /file <plik> [pyt] (/f)   - wysyla zawartosc pliku z kodem + pytanie" -ForegroundColor Gray
+    Write-Host "  /m                        - tryb wieloliniowy (zakoncz linia: /end)" -ForegroundColor Gray
+    Write-Host "  /clear                    - czysci historie rozmowy" -ForegroundColor Gray
+    Write-Host "  /help                     - wyswietla ta pomoc" -ForegroundColor Gray
+    Write-Host "  /exit (lub /q)            - zamyka czat (model ZOSTAJACY w pamieci przez $($Cfg['keep_alive']))" -ForegroundColor Gray
+    Write-Host "  /stop                     - zamyka czat I wyladowuje model z pamieci RAM/VRAM" -ForegroundColor Gray
     Write-Host ""
 }
 
@@ -721,13 +918,55 @@ if ($Start) {
     exit 0
 }
 
-# Tryb szybkiego pojedynczego pytania z terminala: ai "jak zrobic X w pythonie?"
-if ($Query -and $Query.Count -gt 0) {
-    $singleQuestion = ($Query -join " ").Trim()
+# Tryb szybkiego pojedynczego pytania z terminala: ai "pytanie", ai -Image plik.png "pytanie", ai -Paste "pytanie"
+$hasOneShotImages = ($Image -and $Image.Count -gt 0)
+$hasOneShotQuery  = ($Query -and $Query.Count -gt 0)
+if ($hasOneShotQuery -or $hasOneShotImages -or $Paste) {
+    $singleQuestion = if ($hasOneShotQuery) { ($Query -join " ").Trim() } else { "" }
+    $oneShotB64 = New-Object System.Collections.Generic.List[string]
+
+    if ($hasOneShotImages) {
+        foreach ($imgPath in $Image) {
+            $enc = Convert-ImageFileToBase64 -FilePath $imgPath -MaxDim $MaxImageDim
+            $oneShotB64.Add($enc.Base64)
+            Write-Host "[i] Dolaczono obraz: $(Format-ImageInfo -ImgInfo $enc)" -ForegroundColor DarkGray
+        }
+    }
+
+    if ($Paste) {
+        $clipImgs = Get-ClipboardImages -MaxDim $MaxImageDim
+        if ($clipImgs.Count -gt 0) {
+            foreach ($ci in $clipImgs) {
+                $oneShotB64.Add($ci.Base64)
+                Write-Host "[i] Dolaczono obraz ze schowka: $(Format-ImageInfo -ImgInfo $ci)" -ForegroundColor DarkGray
+            }
+        } else {
+            $clipTxt = ""
+            try { $clipTxt = Get-Clipboard -Raw } catch {}
+            if ([string]::IsNullOrWhiteSpace($clipTxt)) {
+                Write-Host "[!] Schowek jest pusty (brak obrazu ani tekstu)." -ForegroundColor Yellow
+                exit 1
+            }
+            $clipLines = ($clipTxt -split "`r?`n").Count
+            Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
+            $qPrefix = if (-not [string]::IsNullOrEmpty($singleQuestion)) { $singleQuestion } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
+            $fence = '```'
+            $singleQuestion = "$qPrefix`n`n$fence`n$clipTxt`n$fence"
+        }
+    }
+
+    if ([string]::IsNullOrEmpty($singleQuestion) -and $oneShotB64.Count -gt 0) {
+        $singleQuestion = "Przeanalizuj ten obraz. Jesli zawiera kod, zadanie lub blad, podaj poprawne rozwiazanie bez komentarzy w kodzie."
+    }
+
     if (-not [string]::IsNullOrEmpty($singleQuestion)) {
         $Messages = New-Object System.Collections.Generic.List[object]
         $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
-        $Messages.Add(@{ role = "user";   content = $singleQuestion })
+        $uMsg = @{ role = "user"; content = $singleQuestion }
+        if ($oneShotB64.Count -gt 0) {
+            $uMsg["images"] = [string[]]$oneShotB64.ToArray()
+        }
+        $Messages.Add($uMsg)
 
         $reply = Invoke-OllamaChatStream -Messages $Messages
         if ($Copy -and -not [string]::IsNullOrEmpty($reply)) {
@@ -746,9 +985,9 @@ if ($Query -and $Query.Count -gt 0) {
 $cpuNote = if ($CpuOnly) { " | Tryb: CPU" } else { "" }
 Write-Host "==========================================================" -ForegroundColor DarkCyan
 Write-Host "  Offline Code AI  |  Model: $ModelName$cpuNote" -ForegroundColor White
-Write-Host "  Silnik: oficjalna Ollama v$ollamaVer (100% OFFLINE)" -ForegroundColor Green
+Write-Host "  Silnik: oficjalna Ollama v$ollamaVer (100% OFFLINE | Kod + Zdjecia)" -ForegroundColor Green
 Write-Host "==========================================================" -ForegroundColor DarkCyan
-Write-Host "  /copy (kod) | /paste (schowek) | /file | /exit (zostaje w tle) | /stop (zwalnia RAM)" -ForegroundColor DarkGray
+Write-Host "  /img (zdjecie/screen) | /paste (screen lub tekst) | /copy (kod) | /file | /exit | /stop" -ForegroundColor DarkGray
 Write-Host ""
 
 $Messages = New-Object System.Collections.Generic.List[object]
@@ -769,6 +1008,7 @@ while ($true) {
     }
 
     $promptToSend = $trimmed
+    $imagesToSend = New-Object System.Collections.Generic.List[string]
     if ($trimmed.StartsWith("\/")) {
         $promptToSend = $trimmed.Substring(1)
     } else {
@@ -851,18 +1091,82 @@ while ($true) {
                 }
                 continue
             }
-            if ($cmdName -eq "paste") {
-                $clip = ""
-                try { $clip = Get-Clipboard -Raw } catch {}
-                if ([string]::IsNullOrWhiteSpace($clip)) {
-                    Write-Host "[!] Schowek jest pusty." -ForegroundColor Yellow
-                    continue
+            if ($cmdName -eq "img") {
+                $imgFilePath = ""
+                $imgQuestion = ""
+
+                if (-not [string]::IsNullOrEmpty($cmdArgs)) {
+                    if ($cmdArgs -match '^(?:"([^"]+)"|''([^'']+)''|(\S+))(?:\s+(.*))?$') {
+                        $candPath = if ($Matches[1]) { $Matches[1] } elseif ($Matches[2]) { $Matches[2] } else { $Matches[3] }
+                        $candRest = if ($Matches[4]) { $Matches[4].Trim() } else { "" }
+                        if (Test-Path -LiteralPath $candPath -PathType Leaf) {
+                            $imgFilePath = $candPath
+                            $imgQuestion = $candRest
+                        } else {
+                            $imgQuestion = $cmdArgs
+                        }
+                    } else {
+                        $imgQuestion = $cmdArgs
+                    }
                 }
-                $question = if (-not [string]::IsNullOrEmpty($cmdArgs)) { $cmdArgs } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
-                $clipLines = ($clip -split "`r?`n").Count
-                Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
-                $fence = '```'
-                $promptToSend = "$question`n`n$fence`n$clip`n$fence"
+
+                if (-not [string]::IsNullOrEmpty($imgFilePath)) {
+                    try {
+                        $enc = Convert-ImageFileToBase64 -FilePath $imgFilePath -MaxDim $MaxImageDim
+                        $imagesToSend.Add($enc.Base64)
+                        Write-Host "[i] Dolaczono obraz: $(Format-ImageInfo -ImgInfo $enc)" -ForegroundColor DarkGray
+                    } catch {
+                        Write-Host "[!] $($_.Exception.Message)" -ForegroundColor Yellow
+                        continue
+                    }
+                } else {
+                    $clipImgs = Get-ClipboardImages -MaxDim $MaxImageDim
+                    if ($clipImgs.Count -gt 0) {
+                        foreach ($ci in $clipImgs) {
+                            $imagesToSend.Add($ci.Base64)
+                            Write-Host "[i] Dolaczono obraz ze schowka: $(Format-ImageInfo -ImgInfo $ci)" -ForegroundColor DarkGray
+                        }
+                    } else {
+                        if (-not [string]::IsNullOrEmpty($cmdArgs)) {
+                            Write-Host "[!] Nie znaleziono pliku obrazu i brak zdjecia/screena w schowku." -ForegroundColor Yellow
+                        } else {
+                            Write-Host "[!] Brak obrazu w schowku. Zrob zrzut ekranu (Win+Shift+S) albo wpisz: /img sciezka.png pytanie" -ForegroundColor Yellow
+                        }
+                        continue
+                    }
+                }
+
+                $promptToSend = if (-not [string]::IsNullOrEmpty($imgQuestion)) {
+                    $imgQuestion
+                } else {
+                    "Przeanalizuj ten obraz. Jesli zawiera kod, zadanie lub blad, podaj poprawne rozwiazanie bez komentarzy w kodzie."
+                }
+            }
+            elseif ($cmdName -eq "paste") {
+                $clipImgs = Get-ClipboardImages -MaxDim $MaxImageDim
+                if ($clipImgs.Count -gt 0) {
+                    foreach ($ci in $clipImgs) {
+                        $imagesToSend.Add($ci.Base64)
+                        Write-Host "[i] Dolaczono obraz ze schowka: $(Format-ImageInfo -ImgInfo $ci)" -ForegroundColor DarkGray
+                    }
+                    $promptToSend = if (-not [string]::IsNullOrEmpty($cmdArgs)) {
+                        $cmdArgs
+                    } else {
+                        "Przeanalizuj ten obraz. Jesli zawiera kod, zadanie lub blad, podaj poprawne rozwiazanie bez komentarzy w kodzie."
+                    }
+                } else {
+                    $clip = ""
+                    try { $clip = Get-Clipboard -Raw } catch {}
+                    if ([string]::IsNullOrWhiteSpace($clip)) {
+                        Write-Host "[!] Schowek jest pusty (brak obrazu ani tekstu)." -ForegroundColor Yellow
+                        continue
+                    }
+                    $question = if (-not [string]::IsNullOrEmpty($cmdArgs)) { $cmdArgs } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
+                    $clipLines = ($clip -split "`r?`n").Count
+                    Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
+                    $fence = '```'
+                    $promptToSend = "$question`n`n$fence`n$clip`n$fence"
+                }
             }
             elseif ($cmdName -eq "file") {
                 if ([string]::IsNullOrEmpty($cmdArgs) -or $cmdArgs -notmatch '^(?:"([^"]+)"|(\S+))(?:\s+(.*))?$') {
@@ -912,7 +1216,12 @@ while ($true) {
         }
     }
 
-    $Messages.Add(@{ role = "user"; content = $promptToSend })
+    $userMessage = @{ role = "user"; content = $promptToSend }
+    if ($imagesToSend.Count -gt 0) {
+        $userMessage["images"] = [string[]]$imagesToSend.ToArray()
+    }
+    $Messages.Add($userMessage)
+    Prune-OldImagesFromHistory -Messages $Messages -KeepRecentImageTurns 2
 
     while ($Messages.Count -gt 25) {
         $Messages.RemoveAt(1)

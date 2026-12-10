@@ -1,5 +1,5 @@
 # ==============================================================================
-# Offline Code AI (Qwen2.5-Coder-7B + oficjalna podpisana Ollama) - Instalator
+# Offline Code AI (Qwen3-VL-8B + oficjalna podpisana Ollama) - Instalator
 # ==============================================================================
 $RepoOwner  = "ArriQ0"
 $RepoName   = "Gh26Db0w33"
@@ -9,8 +9,8 @@ $RepoBranch = "main"
 # Mozna nadpisac zmienna srodowiskowa $env:AI_TARGET_DIR
 $TargetDir  = if ($env:AI_TARGET_DIR) { $env:AI_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "offline-code-ai" }
 
-$ModelName  = "qwen2.5-coder:7b-instruct-q3_K_M"
-$OldModels  = @("qwen2.5-coder:7b")
+$ModelName  = "qwen3-vl:8b"
+$OldModels  = @("qwen2.5-coder:7b", "qwen2.5-coder:7b-instruct-q3_K_M")
 $OllamaHost = "http://127.0.0.1:11434"
 
 if ($env:AI_REPO -and $env:AI_REPO -match "^([^/]+)/([^/]+)$") {
@@ -281,8 +281,8 @@ if (-not (Test-OllamaApi)) {
 }
 Write-Ok "Serwer Ollama dziala cicho w tle ($OllamaHost)."
 
-# 5. Pobranie lzejszego modelu 7B (qwen2.5-coder:7b-instruct-q3_K_M, ~3.8 GB)
-Write-Step "Sprawdzanie modelu $ModelName (~3.8 GB)..."
+# 5. Pobranie modelu multimodalnego (qwen3-vl:8b, ~6.2 GB)
+Write-Step "Sprawdzanie modelu $ModelName (~6.2 GB)..."
 $tagsResp = Get-LocalJson -Url "$OllamaHost/api/tags"
 $alreadyPulled = $false
 if ($tagsResp -and $tagsResp.models) {
@@ -292,12 +292,12 @@ if ($tagsResp -and $tagsResp.models) {
 if ($alreadyPulled) {
     Write-Ok "Model $ModelName jest juz pobrany."
 } else {
-    Write-Host "    Pobieranie modelu $ModelName (~3.8 GB, jednorazowo)..." -ForegroundColor Gray
+    Write-Host "    Pobieranie modelu $ModelName (~6.2 GB, jednorazowo)..." -ForegroundColor Gray
     & $OllamaExe pull $ModelName
     if ($LASTEXITCODE -ne 0) {
         throw "Nie udalo sie pobrac modelu $ModelName (kod wyjscia: $LASTEXITCODE)."
     }
-    Write-Ok "Model $ModelName gotowy do pracy 100% offline."
+    Write-Ok "Model $ModelName gotowy do pracy 100% offline (kod + zdjecia)."
 }
 
 # Usuniecie starszego, ciezszego wariantu modelu (jesli byl wczesniej pobrany)
@@ -346,7 +346,9 @@ Write-Host "  Skrypty: $TargetDir" -ForegroundColor White
 Write-Host ""
 Write-Host "  Od teraz dziala w 100% OFFLINE i w tle." -ForegroundColor Cyan
 Write-Host "  Komendy w dowolnym terminalu (VS Code / PyCharm / PowerShell):" -ForegroundColor Gray
-Write-Host "    ai                  - otwiera czat (natychmiast po zaladowaniu modelu)" -ForegroundColor Yellow
+Write-Host "    ai                  - otwiera czat (kod + zdjecia przez /img i /paste)" -ForegroundColor Yellow
+Write-Host "    ai -Image plik.png `"pytanie`" - szybka analiza zdjecia/screena w konsoli" -ForegroundColor Yellow
+Write-Host "    ai -Paste `"pytanie`" - wysyla screen (Win+Shift+S) lub tekst ze schowka" -ForegroundColor Yellow
 Write-Host "    ai -Start           - laduje model w tle bez otwierania czatu" -ForegroundColor Yellow
 Write-Host "    ai `"pytanie`"        - szybka odpowiedz na jedno pytanie w konsoli" -ForegroundColor Yellow
 Write-Host "    ai -Copy `"pytanie`"  - odpowiada i kopiuje kod prosto do schowka" -ForegroundColor Yellow
