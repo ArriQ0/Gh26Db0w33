@@ -1,5 +1,5 @@
 {
-  "model": "qwen2.5-coder:7b",
+  "model": "qwen2.5-coder:7b-instruct-q3_K_M",
   "host": "http://127.0.0.1:11434",
   "ctx_size": 8192,
   "temperature": 0.2,

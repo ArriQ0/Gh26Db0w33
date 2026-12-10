@@ -9,7 +9,8 @@ $RepoBranch = "main"
 # Mozna nadpisac zmienna srodowiskowa $env:AI_TARGET_DIR
 $TargetDir  = if ($env:AI_TARGET_DIR) { $env:AI_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "offline-code-ai" }
 
-$ModelName  = "qwen2.5-coder:7b"
+$ModelName  = "qwen2.5-coder:7b-instruct-q3_K_M"
+$OldModels  = @("qwen2.5-coder:7b")
 $OllamaHost = "http://127.0.0.1:11434"
 
 if ($env:AI_REPO -and $env:AI_REPO -match "^([^/]+)/([^/]+)$") {
@@ -39,12 +40,27 @@ function Write-Warn($msg) {
 function Download-File {
     param(
         [Parameter(Mandatory = $true)][string]$Url,
-        [Parameter(Mandatory = $true)][string]$OutFile
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [switch]$Resume,
+        [switch]$Quiet
     )
 
     $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
     if ($curlCmd) {
-        & $curlCmd.Source -L --fail --retry 5 --retry-delay 3 --progress-bar -o $OutFile $Url
+        $curlArgs = @(
+            "-L", "--fail",
+            "--connect-timeout", "15",
+            "--happy-eyeballs-timeout-ms", "200",
+            "--speed-limit", "10240",
+            "--speed-time", "25",
+            "--retry", "5",
+            "--retry-delay", "2"
+        )
+        if ($Resume) { $curlArgs += @("-C", "-") }
+        if ($Quiet)  { $curlArgs += @("-sS") } else { $curlArgs += @("--progress-bar") }
+        $curlArgs += @("-o", $OutFile, $Url)
+
+        & $curlCmd.Source @curlArgs
         if ($LASTEXITCODE -ne 0) {
             throw "Pobieranie nie powiodlo sie (curl kod wyjscia: $LASTEXITCODE) dla URL: $Url"
         }
@@ -52,18 +68,45 @@ function Download-File {
         $prevPref = $ProgressPreference
         $ProgressPreference = "SilentlyContinue"
         try {
-            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -TimeoutSec 60
         } finally {
             $ProgressPreference = $prevPref
         }
     }
 }
 
-function Find-OllamaExe {
-    $cmd = Get-Command "ollama.exe" -ErrorAction SilentlyContinue
-    if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) {
-        return $cmd.Source
+function Download-SmallFilesBatch {
+    param(
+        [string]$BaseUrl,
+        [string[]]$Files,
+        [string]$DestDir
+    )
+
+    $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if ($curlCmd -and $Files.Count -gt 1) {
+        # Jedno polaczenie HTTP/2 dla wszystkich malych plikow (ulamki sekundy)
+        $curlArgs = @(
+            "-L", "--fail", "-sS",
+            "--connect-timeout", "15",
+            "--happy-eyeballs-timeout-ms", "200",
+            "--retry", "3",
+            "--retry-delay", "1"
+        )
+        foreach ($f in $Files) {
+            $curlArgs += @("-o", (Join-Path $DestDir $f), "$BaseUrl/$f")
+        }
+        & $curlCmd.Source @curlArgs
+        if ($LASTEXITCODE -eq 0) {
+            return
+        }
     }
+
+    foreach ($f in $Files) {
+        Download-File -Url "$BaseUrl/$f" -OutFile (Join-Path $DestDir $f) -Quiet
+    }
+}
+
+function Find-OllamaExe {
     $candidates = @(
         (Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"),
         (Join-Path $env:ProgramFiles "Ollama\ollama.exe")
@@ -73,15 +116,52 @@ function Find-OllamaExe {
             return $c
         }
     }
+    $cmd = Get-Command "ollama.exe" -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-Path -LiteralPath $cmd.Source)) {
+        return $cmd.Source
+    }
     return $null
 }
 
 function Test-OllamaApi {
+    # Bezposrednie szybkie sprawdzenie 127.0.0.1 bez WPAD/proxy (.NET)
+    $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if ($curlCmd) {
+        & $curlCmd.Source -sf --noproxy "*" --max-time 2 "$OllamaHost/api/version" | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    }
     try {
-        $r = Invoke-WebRequest -Uri "$OllamaHost/api/version" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-        return ($r.StatusCode -eq 200)
+        $req = [System.Net.HttpWebRequest]::Create("$OllamaHost/api/version")
+        $req.Proxy   = $null
+        $req.Timeout = 2000
+        $resp = $req.GetResponse()
+        $ok = ($resp.StatusCode -eq 200)
+        $resp.Close()
+        return $ok
     } catch {
         return $false
+    }
+}
+
+function Get-LocalJson {
+    param([string]$Url)
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Proxy   = $null
+        $req.Timeout = 5000
+        $resp = $req.GetResponse()
+        try {
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            try {
+                return ($reader.ReadToEnd() | ConvertFrom-Json)
+            } finally {
+                $reader.Dispose()
+            }
+        } finally {
+            $resp.Close()
+        }
+    } catch {
+        return $null
     }
 }
 
@@ -126,56 +206,56 @@ if ($IsLocalSource) {
     }
 } else {
     $RawBase = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$RepoBranch"
+    $toDownload = @()
     foreach ($file in $AppFiles) {
         $dst = Join-Path $TargetDir $file
         if (($file -eq "config.json") -and (Test-Path -LiteralPath $dst) -and $KeepConfig) {
             Write-Ok "Zachowano istniejacy plik: $file"
-            continue
+        } else {
+            $toDownload += $file
         }
-        $url = "$RawBase/$file"
-        Write-Host "    Pobieram $file ..." -ForegroundColor Gray
-        Download-File -Url $url -OutFile $dst
-        Write-Ok "Pobrano: $file"
+    }
+    if ($toDownload.Count -gt 0) {
+        Write-Host "    Pobieram $($toDownload.Count) plikow skryptow..." -ForegroundColor Gray
+        Download-SmallFilesBatch -BaseUrl $RawBase -Files $toDownload -DestDir $TargetDir
+        Write-Ok "Pobrano skrypty: $($toDownload -join ', ')"
     }
 }
 
-# 3. Instalacja oficjalnej, podpisanej cyfrowo Ollamy
+# 3. Instalacja oficjalnej, podpisanej cyfrowo Ollamy (bez powolnego winget!)
 Write-Step "Sprawdzanie oficjalnego silnika Ollama..."
 $OllamaExe = Find-OllamaExe
 
 if ($OllamaExe) {
     Write-Ok "Ollama jest juz zainstalowana: $OllamaExe"
 } else {
-    $installedViaWinget = $false
-    $wingetCmd = Get-Command "winget.exe" -ErrorAction SilentlyContinue
-    if ($wingetCmd) {
-        Write-Host "    Instaluje oficjalna Ollame przez winget (Ollama.Ollama)..." -ForegroundColor Gray
-        & $wingetCmd.Source install --id Ollama.Ollama -e --accept-package-agreements --accept-source-agreements --silent
-        if ($LASTEXITCODE -eq 0) {
-            $OllamaExe = Find-OllamaExe
-            if ($OllamaExe) {
-                $installedViaWinget = $true
-                Write-Ok "Zainstalowano oficjalna Ollame przez winget."
-            }
-        }
+    $setupPath = Join-Path $env:TEMP "OllamaSetup.exe"
+    Write-Host "    Pobieram oficjalny instalator OllamaSetup.exe z ollama.com..." -ForegroundColor Gray
+    Download-File -Url "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath -Resume
+
+    $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" -PassThru
+    $spinChars = @("|", "/", "-", "\")
+    $spinIdx = 0
+    $startTime = Get-Date
+    while (-not $proc.HasExited) {
+        $elapsed = [int]((Get-Date) - $startTime).TotalSeconds
+        $ch = $spinChars[$spinIdx % $spinChars.Length]
+        $spinIdx++
+        Write-Host "`r    [$ch] Instalowanie Ollama... (${elapsed}s)   " -NoNewline -ForegroundColor Gray
+        Start-Sleep -Milliseconds 300
+    }
+    Write-Host "`r                                                  `r" -NoNewline
+    Remove-Item -LiteralPath $setupPath -Force -ErrorAction SilentlyContinue
+
+    if ($proc.ExitCode -ne 0) {
+        throw "Instalator OllamaSetup.exe zakonczyl sie bledem (kod: $($proc.ExitCode))."
     }
 
-    if (-not $installedViaWinget) {
-        Write-Host "    Pobieram oficjalny instalator OllamaSetup.exe z ollama.com..." -ForegroundColor Gray
-        $setupPath = Join-Path $env:TEMP "OllamaSetup.exe"
-        Download-File -Url "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath
-        Write-Host "    Uruchamiam instalator Ollama (moze to chwile potrwac)..." -ForegroundColor Gray
-        $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" -Wait -PassThru
-        Remove-Item -LiteralPath $setupPath -Force -ErrorAction SilentlyContinue
-        if ($proc.ExitCode -ne 0) {
-            throw "Instalator OllamaSetup.exe zakonczyl sie bledem (kod: $($proc.ExitCode))."
-        }
-        $OllamaExe = Find-OllamaExe
-        if (-not $OllamaExe) {
-            throw "Nie znaleziono ollama.exe po instalacji. Uruchom ponownie terminal i sprobuj jeszcze raz."
-        }
-        Write-Ok "Zainstalowano oficjalna Ollame: $OllamaExe"
+    $OllamaExe = Find-OllamaExe
+    if (-not $OllamaExe) {
+        throw "Nie znaleziono ollama.exe po instalacji. Uruchom ponownie terminal i sprobuj jeszcze raz."
     }
+    Write-Ok "Zainstalowano oficjalna Ollame: $OllamaExe"
 }
 
 # 4. Zamkniecie okienka GUI Ollamy (jesli otworzyl je instalator) i start czystego serwera w tle
@@ -183,7 +263,7 @@ Write-Step "Uruchamianie czystego serwera Ollama w tle (bez okienka)..."
 $guiProcs = Get-Process -Name "ollama app" -ErrorAction SilentlyContinue
 if ($guiProcs) {
     $guiProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
+    Start-Sleep -Milliseconds 700
 }
 
 if (-not (Test-OllamaApi)) {
@@ -192,7 +272,7 @@ if (-not (Test-OllamaApi)) {
     $deadline = (Get-Date).AddSeconds(45)
     while ((Get-Date) -lt $deadline) {
         if (Test-OllamaApi) { break }
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 300
     }
 }
 
@@ -201,26 +281,56 @@ if (-not (Test-OllamaApi)) {
 }
 Write-Ok "Serwer Ollama dziala cicho w tle ($OllamaHost)."
 
-# 5. Pobranie modelu 7B (Qwen2.5-Coder-7B)
-Write-Step "Pobieranie modelu $ModelName (~4.7 GB, jednorazowo)..."
-& $OllamaExe pull $ModelName
-if ($LASTEXITCODE -ne 0) {
-    throw "Nie udalo sie pobrac modelu $ModelName (kod wyjscia: $LASTEXITCODE)."
+# 5. Pobranie lzejszego modelu 7B (qwen2.5-coder:7b-instruct-q3_K_M, ~3.8 GB)
+Write-Step "Sprawdzanie modelu $ModelName (~3.8 GB)..."
+$tagsResp = Get-LocalJson -Url "$OllamaHost/api/tags"
+$alreadyPulled = $false
+if ($tagsResp -and $tagsResp.models) {
+    $alreadyPulled = [bool]($tagsResp.models | Where-Object { $_.name -eq $ModelName })
 }
-Write-Ok "Model $ModelName gotowy do pracy 100% offline."
 
-# 6. Dodanie folderu skryptow na poczatek User PATH (komenda 'ai')
+if ($alreadyPulled) {
+    Write-Ok "Model $ModelName jest juz pobrany."
+} else {
+    Write-Host "    Pobieranie modelu $ModelName (~3.8 GB, jednorazowo)..." -ForegroundColor Gray
+    & $OllamaExe pull $ModelName
+    if ($LASTEXITCODE -ne 0) {
+        throw "Nie udalo sie pobrac modelu $ModelName (kod wyjscia: $LASTEXITCODE)."
+    }
+    Write-Ok "Model $ModelName gotowy do pracy 100% offline."
+}
+
+# Usuniecie starszego, ciezszego wariantu modelu (jesli byl wczesniej pobrany)
+$tagsAfter = Get-LocalJson -Url "$OllamaHost/api/tags"
+if ($tagsAfter -and $tagsAfter.models) {
+    foreach ($oldModel in $OldModels) {
+        $hasOld = $tagsAfter.models | Where-Object { $_.name -eq $oldModel }
+        if ($hasOld) {
+            Write-Host "    Usuwam starszy, ciezszy model $oldModel (oszczednosc miejsca)..." -ForegroundColor Gray
+            & $OllamaExe rm $oldModel | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Ok "Usunieto stary model: $oldModel"
+            }
+        }
+    }
+}
+
+# 6. Dodanie folderu skryptow na poczatek User PATH (tylko jesli wymaga zmiany)
 Write-Step "Konfiguracja komendy 'ai' w zmiennej PATH uzytkownika..."
 try {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($null -eq $userPath) { $userPath = "" }
     $normTarget = $TargetDir.TrimEnd("\")
-    $entries = @($userPath -split ";" | Where-Object {
-        (-not [string]::IsNullOrWhiteSpace($_)) -and ($_.TrimEnd("\") -ine $normTarget)
-    })
-    $newPath = if ($entries.Count -gt 0) { $normTarget + ";" + ($entries -join ";") } else { $normTarget }
-    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    Write-Ok "Ustawiono '$normTarget' w User PATH."
+    $entries = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+
+    if ($entries.Count -gt 0 -and ($entries[0].TrimEnd("\") -ieq $normTarget)) {
+        Write-Ok "Folder '$normTarget' jest juz na poczatku User PATH."
+    } else {
+        $filtered = @($entries | Where-Object { $_.TrimEnd("\") -ine $normTarget })
+        $newPath = if ($filtered.Count -gt 0) { $normTarget + ";" + ($filtered -join ";") } else { $normTarget }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+        Write-Ok "Ustawiono '$normTarget' w User PATH."
+    }
 
     if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -ieq $normTarget })) {
         $env:Path = "$normTarget;$env:Path"
@@ -234,10 +344,10 @@ Write-Host "==========================================================" -Foregro
 Write-Host "  GOTOWE! Zainstalowano oficjalna Ollame + $ModelName" -ForegroundColor Green
 Write-Host "  Skrypty: $TargetDir" -ForegroundColor White
 Write-Host ""
-Write-Host "  Od teraz dziala w 100% OFFLINE i w tle (bez falszywych alertow)." -ForegroundColor Cyan
+Write-Host "  Od teraz dziala w 100% OFFLINE i w tle." -ForegroundColor Cyan
 Write-Host "  Komendy w dowolnym terminalu (VS Code / PyCharm / PowerShell):" -ForegroundColor Gray
 Write-Host "    ai                  - otwiera czat (natychmiast po zaladowaniu modelu)" -ForegroundColor Yellow
-Write-Host "    ai -Start           - laduje model 7B w tle bez otwierania czatu" -ForegroundColor Yellow
+Write-Host "    ai -Start           - laduje model w tle bez otwierania czatu" -ForegroundColor Yellow
 Write-Host "    ai `"pytanie`"        - szybka odpowiedz na jedno pytanie w konsoli" -ForegroundColor Yellow
 Write-Host "    ai -Copy `"pytanie`"  - odpowiada i kopiuje kod prosto do schowka" -ForegroundColor Yellow
 Write-Host "    ai -Status          - sprawdza czy model jest zaladowany w RAM/VRAM" -ForegroundColor Yellow

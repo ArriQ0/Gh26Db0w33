@@ -27,7 +27,7 @@ $ConfigPath = Join-Path $BaseDir "config.json"
 $DefaultSystemPrompt = 'Jestes precyzyjnym asystentem programistycznym dzialajacym lokalnie w konsoli. Odpowiadaj po polsku (chyba ze uzytkownik pisze w innym jezyku). ZASADA OBOWIAZKOWA: NIGDY nie pisz zadnych komentarzy w kodzie - zadnych #, //, /* */, <!-- -->, docstringow ani wyjasnien wewnatrz kodu. Zawsze generuj wylacznie czysty, poprawny, dzialajacy kod bez ani jednego komentarza. Kazdy fragment kodu umieszczaj w poprawnym bloku Markdown (```jezyk ... ```). Odpowiadaj krotko i konkretnie.'
 
 $Cfg = [ordered]@{
-    model         = "qwen2.5-coder:7b"
+    model         = "qwen2.5-coder:7b-instruct-q3_K_M"
     host          = "http://127.0.0.1:11434"
     ctx_size      = 8192
     temperature   = 0.2
@@ -90,9 +90,31 @@ function Find-OllamaExe {
     return $null
 }
 
+function Invoke-OllamaJsonGet {
+    param(
+        [string]$Endpoint,
+        [int]$TimeoutSec = 3
+    )
+    $req = [System.Net.HttpWebRequest]::Create("$OllamaHost$Endpoint")
+    $req.Method  = "GET"
+    $req.Proxy   = $null
+    $req.Timeout = $TimeoutSec * 1000
+    $resp = $req.GetResponse()
+    try {
+        $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+        try {
+            return ($reader.ReadToEnd() | ConvertFrom-Json)
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $resp.Close()
+    }
+}
+
 function Get-OllamaVersion {
     try {
-        $resp = Invoke-RestMethod -Uri "$OllamaHost/api/version" -TimeoutSec 2 -ErrorAction Stop
+        $resp = Invoke-OllamaJsonGet -Endpoint "/api/version" -TimeoutSec 2
         return [string]$resp.version
     } catch {
         return $null
@@ -138,6 +160,7 @@ function Invoke-OllamaJsonPost {
 
     $req = [System.Net.HttpWebRequest]::Create($url)
     $req.Method           = "POST"
+    $req.Proxy            = $null
     $req.ContentType      = "application/json; charset=utf-8"
     $req.ContentLength    = $bytes.Length
     $req.Timeout          = $TimeoutSec * 1000
@@ -217,7 +240,7 @@ if ($Status) {
 
     Write-Host "[OK] Oficjalna Ollama v$ver dziala w tle ($OllamaHost)" -ForegroundColor Green
     try {
-        $ps = Invoke-RestMethod -Uri "$OllamaHost/api/ps" -TimeoutSec 5 -ErrorAction Stop
+        $ps = Invoke-OllamaJsonGet -Endpoint "/api/ps" -TimeoutSec 5
         if ($ps.models -and $ps.models.Count -gt 0) {
             foreach ($m in $ps.models) {
                 $totalGB = [math]::Round(($m.size / 1GB), 2)
@@ -436,6 +459,7 @@ function Invoke-OllamaChatStream {
 
     $req = [System.Net.HttpWebRequest]::Create($url)
     $req.Method           = "POST"
+    $req.Proxy            = $null
     $req.ContentType      = "application/json; charset=utf-8"
     $req.ContentLength    = $bytes.Length
     $req.Timeout          = 300000
@@ -533,6 +557,142 @@ function Read-UserPrompt {
     return ($lines -join "`n")
 }
 
+function Get-EditDistance {
+    param(
+        [string]$A,
+        [string]$B
+    )
+
+    $lenA = $A.Length
+    $lenB = $B.Length
+    if ($lenA -eq 0) { return $lenB }
+    if ($lenB -eq 0) { return $lenA }
+
+    $d = New-Object 'int[,]' ($lenA + 1), ($lenB + 1)
+    for ($i = 0; $i -le $lenA; $i++) { $d[$i, 0] = $i }
+    for ($j = 0; $j -le $lenB; $j++) { $d[0, $j] = $j }
+
+    for ($i = 1; $i -le $lenA; $i++) {
+        for ($j = 1; $j -le $lenB; $j++) {
+            $cost = if ($A[$i - 1] -eq $B[$j - 1]) { 0 } else { 1 }
+            $del  = $d[($i - 1), $j] + 1
+            $ins  = $d[$i, ($j - 1)] + 1
+            $sub  = $d[($i - 1), ($j - 1)] + $cost
+            $best = [Math]::Min($del, [Math]::Min($ins, $sub))
+
+            if ($i -gt 1 -and $j -gt 1 -and $A[$i - 1] -eq $B[$j - 2] -and $A[$i - 2] -eq $B[$j - 1]) {
+                $trans = $d[($i - 2), ($j - 2)] + 1
+                if ($trans -lt $best) { $best = $trans }
+            }
+            $d[$i, $j] = $best
+        }
+    }
+
+    return $d[$lenA, $lenB]
+}
+
+function Resolve-SlashCommand {
+    param([string]$InputText)
+
+    if ([string]::IsNullOrEmpty($InputText)) { return $null }
+    if ($InputText.Contains("`n") -or $InputText.Contains("`r")) { return $null }
+    if (-not $InputText.StartsWith("/")) { return $null }
+    if ($InputText.StartsWith("//") -or $InputText.StartsWith("/*")) { return $null }
+
+    $rawToken = ""
+    $restArgs = ""
+    if ($InputText -match '^/(\S+)(?:\s+(.*))?$') {
+        $rawToken = $Matches[1].ToLowerInvariant()
+        if ($Matches[2]) { $restArgs = $Matches[2].Trim() }
+    } else {
+        return @{ Action = "unknown"; Raw = $InputText; Suggestion = "" }
+    }
+
+    $exactMap = @{
+        "copy"      = "copy"
+        "c"         = "copy"
+        "copyall"   = "copyall"
+        "ca"        = "copyall"
+        "paste"     = "paste"
+        "p"         = "paste"
+        "file"      = "file"
+        "f"         = "file"
+        "m"         = "multiline"
+        "multi"     = "multiline"
+        "multiline" = "multiline"
+        "help"      = "help"
+        "?"         = "help"
+        "clear"     = "clear"
+        "exit"      = "exit"
+        "q"         = "exit"
+        "stop"      = "stop"
+    }
+
+    if ($exactMap.ContainsKey($rawToken)) {
+        return @{
+            Action    = "execute"
+            Command   = $exactMap[$rawToken]
+            Args      = $restArgs
+            Raw       = "/$rawToken"
+            Corrected = $false
+        }
+    }
+
+    $candidates = @(
+        @{ Name = "copy";      Command = "copy";      Auto = $true }
+        @{ Name = "copyall";   Command = "copyall";   Auto = $true }
+        @{ Name = "paste";     Command = "paste";     Auto = $true }
+        @{ Name = "file";      Command = "file";      Auto = $true }
+        @{ Name = "help";      Command = "help";      Auto = $true }
+        @{ Name = "multiline"; Command = "multiline"; Auto = $true }
+        @{ Name = "clear";     Command = "clear";     Auto = $false }
+        @{ Name = "exit";      Command = "exit";      Auto = $false }
+        @{ Name = "stop";      Command = "stop";      Auto = $false }
+    )
+
+    $scored = @()
+    foreach ($cand in $candidates) {
+        $dist = Get-EditDistance -A $rawToken -B $cand.Name
+        $scored += [PSCustomObject]@{
+            Name    = $cand.Name
+            Command = $cand.Command
+            Auto    = $cand.Auto
+            Dist    = $dist
+        }
+    }
+    $scored = $scored | Sort-Object Dist, Name
+
+    $best   = $scored[0]
+    $second = $scored[1]
+    $isUnique = ($best.Dist -lt $second.Dist)
+    $autoMaxDist = if ($best.Name.Length -ge 5 -and $rawToken.Length -ge 4) { 2 } else { 1 }
+
+    if ($rawToken.Length -ge 2 -and $best.Auto -and $isUnique -and $best.Dist -le $autoMaxDist) {
+        return @{
+            Action    = "execute"
+            Command   = $best.Command
+            Args      = $restArgs
+            Raw       = "/$rawToken"
+            Corrected = $true
+            Canonical = "/$($best.Name)"
+        }
+    }
+
+    if ($rawToken.Length -ge 2 -and $best.Dist -le 2) {
+        return @{
+            Action     = "suggest"
+            Raw        = "/$rawToken"
+            Suggestion = "/$($best.Name)"
+        }
+    }
+
+    return @{
+        Action     = "unknown"
+        Raw        = "/$rawToken"
+        Suggestion = ""
+    }
+}
+
 function Show-Help {
     Write-Host ""
     Write-Host "Dostepne komendy:" -ForegroundColor Cyan
@@ -604,128 +764,152 @@ while ($true) {
     $trimmed = $userInput.Trim()
     if ([string]::IsNullOrEmpty($trimmed)) { continue }
 
-    if ($trimmed -ieq "/exit" -or $trimmed -ieq "/q" -or $trimmed -ieq "exit") {
+    if ($trimmed -ieq "exit") {
         break
-    }
-
-    if ($trimmed -ieq "/stop") {
-        $stopOnExit = $true
-        break
-    }
-
-    if ($trimmed -ieq "/help" -or $trimmed -ieq "/?") {
-        Show-Help
-        continue
-    }
-
-    if ($trimmed -ieq "/clear") {
-        $Messages.Clear()
-        $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
-        $script:LastReply = ""
-        $script:LastCodeBlocks = [string[]]@()
-        Write-Host "[OK] Historia rozmowy wyczyszczona." -ForegroundColor Yellow
-        continue
-    }
-
-    if ($trimmed -ieq "/copy all" -or $trimmed -ieq "/ca") {
-        if ([string]::IsNullOrEmpty($script:LastReply)) {
-            Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
-        } elseif (Copy-ToClipboardSafe -Text $script:LastReply) {
-            Write-Host "[OK] Skopiowano cala ostatnia odpowiedz do schowka." -ForegroundColor Green
-        } else {
-            Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
-        }
-        continue
-    }
-
-    if ($trimmed -match '^/(copy|c)(?:\s+(\d+))?$') {
-        if ([string]::IsNullOrEmpty($script:LastReply)) {
-            Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
-            continue
-        }
-
-        if ($script:LastCodeBlocks.Count -eq 0) {
-            if (Copy-ToClipboardSafe -Text $script:LastReply) {
-                Write-Host "[OK] Brak wydzielonego bloku kodu - skopiowano cala odpowiedz do schowka." -ForegroundColor Green
-            }
-            continue
-        }
-
-        $idx = $script:LastCodeBlocks.Count
-        if ($Matches[2]) {
-            $idx = [int]$Matches[2]
-        }
-
-        if ($idx -lt 1 -or $idx -gt $script:LastCodeBlocks.Count) {
-            Write-Host "[!] Podaj numer od 1 do $($script:LastCodeBlocks.Count)." -ForegroundColor Yellow
-            continue
-        }
-
-        $codeText = $script:LastCodeBlocks[$idx - 1]
-        if (Copy-ToClipboardSafe -Text $codeText) {
-            $lineCount = ($codeText -split "`r?`n").Count
-            Write-Host "[OK] Skopiowano blok kodu #$idx do schowka ($lineCount linii)." -ForegroundColor Green
-        } else {
-            Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
-        }
-        continue
     }
 
     $promptToSend = $trimmed
+    if ($trimmed.StartsWith("\/")) {
+        $promptToSend = $trimmed.Substring(1)
+    } else {
+        $cmdRes = Resolve-SlashCommand -InputText $trimmed
+        if ($null -ne $cmdRes) {
+            if ($cmdRes.Action -eq "suggest") {
+                Write-Host "[!] Nieznana komenda '$($cmdRes.Raw)'. Czy chodzilo o '$($cmdRes.Suggestion)'? (nie wyslano do AI)" -ForegroundColor Yellow
+                continue
+            }
+            if ($cmdRes.Action -eq "unknown") {
+                Write-Host "[!] Nieznana komenda '$($cmdRes.Raw)' (nie wyslano do AI). Wpisz /help aby zobaczyc liste komend." -ForegroundColor Yellow
+                continue
+            }
 
-    if ($trimmed -match '^/(paste|p)(?:\s+(.*))?$') {
-        $clip = ""
-        try { $clip = Get-Clipboard -Raw } catch {}
-        if ([string]::IsNullOrWhiteSpace($clip)) {
-            Write-Host "[!] Schowek jest pusty." -ForegroundColor Yellow
-            continue
-        }
-        $question = if ($Matches[2]) { $Matches[2].Trim() } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
-        $clipLines = ($clip -split "`r?`n").Count
-        Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
-        $fence = '```'
-        $promptToSend = "$question`n`n$fence`n$clip`n$fence"
-    }
-    elseif ($trimmed -match '^/(file|f)\s+(?:"([^"]+)"|(\S+))(?:\s+(.*))?$') {
-        $filePath = if ($Matches[2]) { $Matches[2] } else { $Matches[3] }
-        $question = if ($Matches[4]) { $Matches[4].Trim() } else { "Przeanalizuj ten plik z kodem, wyjasnij jak dziala i wskaz ewentualne bledy:" }
+            if ($cmdRes.Corrected) {
+                Write-Host "[i] Poprawiono literowke: '$($cmdRes.Raw)' -> '$($cmdRes.Canonical)'" -ForegroundColor DarkGray
+            }
 
-        if (-not (Test-Path -LiteralPath $filePath)) {
-            Write-Host "[!] Nie znaleziono pliku: $filePath" -ForegroundColor Yellow
-            continue
-        }
+            $cmdName = $cmdRes.Command
+            $cmdArgs = $cmdRes.Args
 
-        $fileInfo = Get-Item -LiteralPath $filePath
-        if ($fileInfo.Length -gt 40000) {
-            Write-Host "[!] Plik jest duzy ($([math]::Round($fileInfo.Length / 1KB, 1)) KB) - moze przekroczyc okno kontekstu." -ForegroundColor Yellow
-        }
-
-        $fileContent = [System.IO.File]::ReadAllText($fileInfo.FullName, [System.Text.Encoding]::UTF8)
-        $lang = Get-LanguageFromExtension -Path $fileInfo.FullName
-        Write-Host "[i] Dolaczono plik: $($fileInfo.Name) ($([math]::Round($fileInfo.Length / 1KB, 1)) KB)" -ForegroundColor DarkGray
-        $fence = '```'
-        $promptToSend = "$question`n`nPlik: $($fileInfo.Name)`n$fence$lang`n$fileContent`n$fence"
-    }
-    elseif ($trimmed -ieq "/m") {
-        Write-Host "Tryb wieloliniowy - wklej kod/pytanie, a na koncu wpisz w nowej linii /end (lub /cancel):" -ForegroundColor DarkGray
-        $mlLines = New-Object System.Collections.Generic.List[string]
-        $cancelled = $false
-        while ($true) {
-            $ml = Read-Host
-            if ($null -eq $ml -or $ml.Trim() -ieq "/cancel") {
-                $cancelled = $true
+            if ($cmdName -eq "exit") {
                 break
             }
-            if ($ml.Trim() -ieq "/end") {
+            if ($cmdName -eq "stop") {
+                $stopOnExit = $true
                 break
             }
-            $mlLines.Add($ml)
+            if ($cmdName -eq "help") {
+                Show-Help
+                continue
+            }
+            if ($cmdName -eq "clear") {
+                $Messages.Clear()
+                $Messages.Add(@{ role = "system"; content = [string]$Cfg["system_prompt"] })
+                $script:LastReply = ""
+                $script:LastCodeBlocks = [string[]]@()
+                Write-Host "[OK] Historia rozmowy wyczyszczona." -ForegroundColor Yellow
+                continue
+            }
+            if ($cmdName -eq "copyall" -or ($cmdName -eq "copy" -and $cmdArgs -ieq "all")) {
+                if ([string]::IsNullOrEmpty($script:LastReply)) {
+                    Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
+                } elseif (Copy-ToClipboardSafe -Text $script:LastReply) {
+                    Write-Host "[OK] Skopiowano cala ostatnia odpowiedz do schowka." -ForegroundColor Green
+                } else {
+                    Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
+                }
+                continue
+            }
+            if ($cmdName -eq "copy") {
+                if (-not [string]::IsNullOrEmpty($cmdArgs) -and $cmdArgs -notmatch '^\d+$') {
+                    Write-Host "[!] Nieprawidlowy argument dla /copy: '$cmdArgs'. Uzyj: /copy, /copy <numer> lub /copy all." -ForegroundColor Yellow
+                    continue
+                }
+                if ([string]::IsNullOrEmpty($script:LastReply)) {
+                    Write-Host "[!] Brak odpowiedzi do skopiowania." -ForegroundColor Yellow
+                    continue
+                }
+                if ($script:LastCodeBlocks.Count -eq 0) {
+                    if (Copy-ToClipboardSafe -Text $script:LastReply) {
+                        Write-Host "[OK] Brak wydzielonego bloku kodu - skopiowano cala odpowiedz do schowka." -ForegroundColor Green
+                    }
+                    continue
+                }
+                $idx = $script:LastCodeBlocks.Count
+                if ($cmdArgs -match '^\d+$') {
+                    $idx = [int]$cmdArgs
+                }
+                if ($idx -lt 1 -or $idx -gt $script:LastCodeBlocks.Count) {
+                    Write-Host "[!] Podaj numer od 1 do $($script:LastCodeBlocks.Count)." -ForegroundColor Yellow
+                    continue
+                }
+                $codeText = $script:LastCodeBlocks[$idx - 1]
+                if (Copy-ToClipboardSafe -Text $codeText) {
+                    $lineCount = ($codeText -split "`r?`n").Count
+                    Write-Host "[OK] Skopiowano blok kodu #$idx do schowka ($lineCount linii)." -ForegroundColor Green
+                } else {
+                    Write-Host "[!] Nie udalo sie zapisac do schowka." -ForegroundColor Red
+                }
+                continue
+            }
+            if ($cmdName -eq "paste") {
+                $clip = ""
+                try { $clip = Get-Clipboard -Raw } catch {}
+                if ([string]::IsNullOrWhiteSpace($clip)) {
+                    Write-Host "[!] Schowek jest pusty." -ForegroundColor Yellow
+                    continue
+                }
+                $question = if (-not [string]::IsNullOrEmpty($cmdArgs)) { $cmdArgs } else { "Przeanalizuj ten kod, wskaz ewentualne bledy i zaproponuj poprawke:" }
+                $clipLines = ($clip -split "`r?`n").Count
+                Write-Host "[i] Dolaczono tekst ze schowka ($clipLines linii)." -ForegroundColor DarkGray
+                $fence = '```'
+                $promptToSend = "$question`n`n$fence`n$clip`n$fence"
+            }
+            elseif ($cmdName -eq "file") {
+                if ([string]::IsNullOrEmpty($cmdArgs) -or $cmdArgs -notmatch '^(?:"([^"]+)"|(\S+))(?:\s+(.*))?$') {
+                    Write-Host "[!] Podaj sciezke do pliku, np.: /file app.py znajdz blad" -ForegroundColor Yellow
+                    continue
+                }
+                $filePath = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+                $question = if ($Matches[3]) { $Matches[3].Trim() } else { "Przeanalizuj ten plik z kodem, wyjasnij jak dziala i wskaz ewentualne bledy:" }
+
+                if (-not (Test-Path -LiteralPath $filePath)) {
+                    Write-Host "[!] Nie znaleziono pliku: $filePath" -ForegroundColor Yellow
+                    continue
+                }
+
+                $fileInfo = Get-Item -LiteralPath $filePath
+                if ($fileInfo.Length -gt 40000) {
+                    Write-Host "[!] Plik jest duzy ($([math]::Round($fileInfo.Length / 1KB, 1)) KB) - moze przekroczyc okno kontekstu." -ForegroundColor Yellow
+                }
+
+                $fileContent = [System.IO.File]::ReadAllText($fileInfo.FullName, [System.Text.Encoding]::UTF8)
+                $lang = Get-LanguageFromExtension -Path $fileInfo.FullName
+                Write-Host "[i] Dolaczono plik: $($fileInfo.Name) ($([math]::Round($fileInfo.Length / 1KB, 1)) KB)" -ForegroundColor DarkGray
+                $fence = '```'
+                $promptToSend = "$question`n`nPlik: $($fileInfo.Name)`n$fence$lang`n$fileContent`n$fence"
+            }
+            elseif ($cmdName -eq "multiline") {
+                Write-Host "Tryb wieloliniowy - wklej kod/pytanie, a na koncu wpisz w nowej linii /end (lub /cancel):" -ForegroundColor DarkGray
+                $mlLines = New-Object System.Collections.Generic.List[string]
+                $cancelled = $false
+                while ($true) {
+                    $ml = Read-Host
+                    if ($null -eq $ml -or $ml.Trim() -ieq "/cancel") {
+                        $cancelled = $true
+                        break
+                    }
+                    if ($ml.Trim() -ieq "/end") {
+                        break
+                    }
+                    $mlLines.Add($ml)
+                }
+                if ($cancelled -or $mlLines.Count -eq 0) {
+                    Write-Host "[i] Anulowano." -ForegroundColor DarkGray
+                    continue
+                }
+                $promptToSend = ($mlLines -join "`n")
+            }
         }
-        if ($cancelled -or $mlLines.Count -eq 0) {
-            Write-Host "[i] Anulowano." -ForegroundColor DarkGray
-            continue
-        }
-        $promptToSend = ($mlLines -join "`n")
     }
 
     $Messages.Add(@{ role = "user"; content = $promptToSend })

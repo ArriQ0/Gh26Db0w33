@@ -3,7 +3,7 @@
 Asystent AI do kodu działający w konsoli Windows (PowerShell, CMD, **VS Code**, **PyCharm**) w **100% offline**.
 
 - **Silnik:** oficjalna, podpisana cyfrowo **Ollama** uruchamiana w trybie bezokienkowym (`ollama serve` w tle — bez wyskakującego okna desktopowego i bez fałszywych alarmów antywirusa).
-- **Model:** `qwen2.5-coder:7b` (~4,7 GB, pobierany jednorazowo) — skonfigurowany tak, aby **zawsze generował czysty kod bez komentarzy**.
+- **Model:** `qwen2.5-coder:7b-instruct-q3_K_M` (~3,8 GB, pobierany jednorazowo) — skonfigurowany tak, aby **zawsze generował czysty kod bez komentarzy**.
 - **Skrypty konsolowe:** instalowane w standardowym folderze użytkownika **`%LOCALAPPDATA%\offline-code-ai`** — automatyczne sklejanie wieloliniowego wklejania (`Ctrl+V`), streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
 
 ---
@@ -18,8 +18,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 
 Skrypt automatycznie:
 1. Tworzy folder `%LOCALAPPDATA%\offline-code-ai` i pobiera skrypty z `ArriQ0/Gh26Db0w33`.
-2. Instaluje oficjalną, podpisaną Ollamę (`winget` lub `OllamaSetup.exe` z `ollama.com`, jeśli nie jest jeszcze zainstalowana).
-3. Zamyka okienko desktopowe Ollamy (jeśli otworzył je instalator), uruchamia czysty serwer `ollama serve` w tle i pobiera model `qwen2.5-coder:7b`.
+2. Pobiera bezpośrednio oficjalny, podpisany instalator `OllamaSetup.exe` z `ollama.com` (z pominięciem powolnego `winget`, z obsługą wznawiania i natychmiastowym startem pobierania).
+3. Zamyka okienko desktopowe Ollamy (jeśli otworzył je instalator), uruchamia czysty serwer `ollama serve` w tle, pobiera lżejszy model `qwen2.5-coder:7b-instruct-q3_K_M` (~3,8 GB) i automatycznie usuwa stary cięższy tag `qwen2.5-coder:7b`, jeśli był wcześniej pobrany.
 4. Dodaje folder skryptów do zmiennej `PATH` użytkownika (komenda `ai`) i automatycznie zamyka okno CMD.
 
 Po zakończeniu instalacji internet nie jest już potrzebny.
@@ -44,7 +44,14 @@ Po instalacji (w już otwartym IDE zrestartuj IDE raz, żeby złapało nowy `PAT
 
 ## 3. Komendy wewnątrz czatu
 
-Zwykłe zaznaczanie tekstu myszką oraz **wklejanie wielu linii naraz (`Ctrl+V`)** działają automatycznie (wszystkie wklejone linie łączą się w jedno zapytanie). Dodatkowo masz szybkie komendy:
+Zwykłe zaznaczanie tekstu myszką oraz **wklejanie wielu linii naraz (`Ctrl+V`)** działają automatycznie (wszystkie wklejone linie łączą się w jedno zapytanie).
+
+Wszystko wpisane w jednej linii zaczynające się od `/` (z wyjątkiem `//` i `/*`) jest traktowane jako komenda i **nigdy nie zostaje przypadkowo wysłane do AI**:
+- drobne literówki w bezpiecznych komendach poprawiają się same (np. `/copa` → `/copy`, `/patse` → `/paste`, `/flie` → `/file`, `/hlp` → `/help`),
+- literówki w komendach czyszczących/zamykających (np. `/clera`, `/exot`, `/stpo`) oraz nieznane komendy są blokowane z podpowiedzią,
+- jeśli celowo chcesz wysłać do AI pojedynczą linię zaczynającą się od `/`, poprzedź ją ukośnikiem `\/` (np. `\/etc/hosts`).
+
+Lista komend:
 
 | Komenda | Działanie |
 |---|---|
@@ -64,7 +71,7 @@ Zwykłe zaznaczanie tekstu myszką oraz **wklejanie wielu linii naraz (`Ctrl+V`)
 ## 4. Konfiguracja (`config.json`)
 
 W pliku `%LOCALAPPDATA%\offline-code-ai\config.json` możesz zmienić m.in.:
-- `model` — np. `qwen2.5-coder:7b` lub większy `qwen2.5-coder:14b`,
+- `model` — domyślnie `qwen2.5-coder:7b-instruct-q3_K_M` (~3,8 GB); możesz też zmienić na `qwen2.5-coder:3b` (~1,9 GB) lub `qwen2.5-coder:7b` (~4,7 GB),
 - `keep_alive` — ile czasu model ma zostać w pamięci po zamknięciu czatu (domyślnie `"30m"`, albo `"-1"` żeby trzymał go cały czas do ręcznego `ai -Stop`),
 - `ctx_size` — okno kontekstu (domyślnie `8192`),
 - `temperature` — `0.2` (niska wartość = precyzyjny kod).
