@@ -222,40 +222,44 @@ if ($IsLocalSource) {
     }
 }
 
-# 3. Instalacja oficjalnej, podpisanej cyfrowo Ollamy (bez powolnego winget!)
+# 3. Instalacja oficjalnej, podpisanej cyfrowo Ollamy (szybki ZIP zamiast wolnego OllamaSetup.exe!)
 Write-Step "Sprawdzanie oficjalnego silnika Ollama..."
 $OllamaExe = Find-OllamaExe
 
 if ($OllamaExe) {
     Write-Ok "Ollama jest juz zainstalowana: $OllamaExe"
 } else {
-    $setupPath = Join-Path $env:TEMP "OllamaSetup.exe"
-    Write-Host "    Pobieram oficjalny instalator OllamaSetup.exe z ollama.com..." -ForegroundColor Gray
-    Download-File -Url "https://ollama.com/download/OllamaSetup.exe" -OutFile $setupPath -Resume
+    $ollamaDir = Join-Path $env:LOCALAPPDATA "Programs\Ollama"
+    $zipPath   = Join-Path $env:TEMP "ollama-windows-amd64.zip"
+    $zipUrl    = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
 
-    $proc = Start-Process -FilePath $setupPath -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" -PassThru
-    $spinChars = @("|", "/", "-", "\")
-    $spinIdx = 0
-    $startTime = Get-Date
-    while (-not $proc.HasExited) {
-        $elapsed = [int]((Get-Date) - $startTime).TotalSeconds
-        $ch = $spinChars[$spinIdx % $spinChars.Length]
-        $spinIdx++
-        Write-Host "`r    [$ch] Instalowanie Ollama... (${elapsed}s)   " -NoNewline -ForegroundColor Gray
-        Start-Sleep -Milliseconds 300
-    }
-    Write-Host "`r                                                  `r" -NoNewline
-    Remove-Item -LiteralPath $setupPath -Force -ErrorAction SilentlyContinue
+    Write-Host "    Pobieram oficjalna paczke ollama-windows-amd64.zip (~1.65 GB, bez GUI)..." -ForegroundColor Gray
+    Download-File -Url $zipUrl -OutFile $zipPath -Resume
 
-    if ($proc.ExitCode -ne 0) {
-        throw "Instalator OllamaSetup.exe zakonczyl sie bledem (kod: $($proc.ExitCode))."
+    if (-not (Test-Path -LiteralPath $ollamaDir)) {
+        New-Item -ItemType Directory -Path $ollamaDir -Force | Out-Null
     }
+
+    $tarCmd = Get-Command "tar.exe" -ErrorAction SilentlyContinue
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($tarCmd) {
+        Write-Host "    Rozpakowywanie Ollama (tar.exe)..." -ForegroundColor Gray
+        & $tarCmd.Source -xf $zipPath -C $ollamaDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Rozpakowywanie archiwum Ollama nie powiodlo sie (tar kod: $LASTEXITCODE)."
+        }
+    } else {
+        Write-Host "    Rozpakowywanie Ollama (Expand-Archive)..." -ForegroundColor Gray
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $ollamaDir -Force
+    }
+    $sw.Stop()
+    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
 
     $OllamaExe = Find-OllamaExe
     if (-not $OllamaExe) {
-        throw "Nie znaleziono ollama.exe po instalacji. Uruchom ponownie terminal i sprobuj jeszcze raz."
+        throw "Nie znaleziono ollama.exe po rozpakowaniu do $ollamaDir."
     }
-    Write-Ok "Zainstalowano oficjalna Ollame: $OllamaExe"
+    Write-Ok "Rozpakowano oficjalna Ollame w $([math]::Round($sw.Elapsed.TotalSeconds, 1))s: $OllamaExe"
 }
 
 # 4. Zamkniecie okienka GUI Ollamy (jesli otworzyl je instalator) i start czystego serwera w tle

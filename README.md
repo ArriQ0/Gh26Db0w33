@@ -18,7 +18,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 
 Skrypt automatycznie:
 1. Tworzy folder `%LOCALAPPDATA%\offline-cd` i pobiera skrypty z `ArriQ0/Gh26Db0w33`.
-2. Pobiera bezpośrednio oficjalny, podpisany instalator `OllamaSetup.exe` z `ollama.com` (z pominięciem powolnego `winget`, z obsługą wznawiania i natychmiastowym startem pobierania).
+2. Pobiera bezpośrednio oficjalną, podpisaną paczkę przenośną `ollama-windows-amd64.zip` (~1,65 GB, bez ciężkiej aplikacji desktopowej) z GitHub Releases i błyskawicznie ją rozpakowuje wbudowanym `tar.exe` (kilkanaście sekund zamiast wielominutowego instalatora `OllamaSetup.exe`).
 3. Zamyka okienko desktopowe Ollamy (jeśli otworzył je instalator), uruchamia czysty serwer `ollama serve` w tle, pobiera model `qwen3-vl:8b` (~6,2 GB) i automatycznie usuwa starsze modele tekstowe (`qwen2.5-coder:7b` / `q3_K_M`), jeśli były wcześniej pobrane.
 4. Dodaje folder skryptów do zmiennej `PATH` użytkownika (komenda `ai`) i automatycznie zamyka okno CMD.
 
