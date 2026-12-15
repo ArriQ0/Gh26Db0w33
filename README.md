@@ -4,7 +4,7 @@ Asystent AI do kodu i obrazów działający w konsoli Windows (PowerShell, CMD, 
 
 - **Silnik:** oficjalna, podpisana cyfrowo **Ollama** uruchamiana w trybie bezokienkowym (`ollama serve` w tle — bez wyskakującego okna desktopowego i bez fałszywych alarmów antywirusa).
 - **Model:** `qwen3-vl:8b` (~6,2 GB, pobierany jednorazowo) — model multimodalny (kod, wiedza ogólna, zdjęcia, zrzuty ekranu, diagramy) skonfigurowany tak, aby **zawsze generował czysty kod bez komentarzy**.
-- **Skrypty konsolowe:** instalowane w standardowym folderze użytkownika **`%LOCALAPPDATA%\offline-code-ai`** — obsługa zdjęć i screenów (`Win + Shift + S` → `/paste` lub `/img`), automatyczne sklejanie wieloliniowego wklejania (`Ctrl+V`), streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
+- **Skrypty konsolowe:** instalowane w standardowym folderze użytkownika **`%LOCALAPPDATA%\offline-cd`** — obsługa zdjęć i screenów (`Win + Shift + S` → `/paste` lub `/img`), automatyczne sklejanie wieloliniowego wklejania (`Ctrl+V`), streaming na żywo, kolorowanie bloków kodu i szybkie kopiowanie do schowka (`/copy`).
 
 ---
 
@@ -17,7 +17,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 ```
 
 Skrypt automatycznie:
-1. Tworzy folder `%LOCALAPPDATA%\offline-code-ai` i pobiera skrypty z `ArriQ0/Gh26Db0w33`.
+1. Tworzy folder `%LOCALAPPDATA%\offline-cd` i pobiera skrypty z `ArriQ0/Gh26Db0w33`.
 2. Pobiera bezpośrednio oficjalny, podpisany instalator `OllamaSetup.exe` z `ollama.com` (z pominięciem powolnego `winget`, z obsługą wznawiania i natychmiastowym startem pobierania).
 3. Zamyka okienko desktopowe Ollamy (jeśli otworzył je instalator), uruchamia czysty serwer `ollama serve` w tle, pobiera model `qwen3-vl:8b` (~6,2 GB) i automatycznie usuwa starsze modele tekstowe (`qwen2.5-coder:7b` / `q3_K_M`), jeśli były wcześniej pobrane.
 4. Dodaje folder skryptów do zmiennej `PATH` użytkownika (komenda `ai`) i automatycznie zamyka okno CMD.
@@ -71,9 +71,26 @@ Po instalacji (w już otwartym IDE zrestartuj IDE raz, żeby złapało nowy `PAT
 
 ## 4. Konfiguracja (`config.json`)
 
-W pliku `%LOCALAPPDATA%\offline-code-ai\config.json` możesz zmienić m.in.:
+W pliku `%LOCALAPPDATA%\offline-cd\config.json` możesz zmienić m.in.:
 - `model` — domyślnie `qwen3-vl:8b` (~6,2 GB); na słabszym laptopie możesz ustawić lżejszy `qwen3-vl:4b` (~3,3 GB),
 - `max_image_dim` — maks. rozdzielczość dłuższego boku wysyłanego zdjęcia (domyślnie `1600` px — ostrzy tekst na screenach i przyspiesza analizę),
 - `keep_alive` — ile czasu model ma zostać w pamięci po zamknięciu czatu (domyślnie `"30m"`, albo `"-1"` do ręcznego `ai -Stop`),
 - `ctx_size` — okno kontekstu (domyślnie `8192`),
 - `temperature` — `0.2` (niska wartość = precyzyjny kod).
+
+---
+
+## 5. Ścieżki instalacji i pełne odinstalowanie
+
+Program instaluje się w standardowych katalogach użytkownika:
+- **Skrypty i konfiguracja:** `%LOCALAPPDATA%\offline-cd`
+- **Silnik Ollama:** `%LOCALAPPDATA%\Programs\Ollama` (oraz dane/logi w `%LOCALAPPDATA%\Ollama`)
+- **Pobrane modele AI:** `%USERPROFILE%\.ollama`
+
+Aby wszystko czysto usunąć (zatrzymać Ollamę, uruchomić jej oficjalny deinstalator, skasować pobrane modele, usunąć wpis z `PATH` oraz usunąć folder skryptów), kliknij dwukrotnie **`uninstall.bat`** w folderze `%LOCALAPPDATA%\offline-cd` albo wpisz w konsoli:
+
+```cmd
+uninstall
+```
+
+*(Z parametrem `uninstall -Force` pomija pytanie o potwierdzenie.)*

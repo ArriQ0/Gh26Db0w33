@@ -5,9 +5,9 @@ $RepoOwner  = "ArriQ0"
 $RepoName   = "Gh26Db0w33"
 $RepoBranch = "main"
 
-# Standardowy folder uzytkownika (%LOCALAPPDATA%\offline-code-ai)
+# Standardowy folder uzytkownika (%LOCALAPPDATA%\offline-cd)
 # Mozna nadpisac zmienna srodowiskowa $env:AI_TARGET_DIR
-$TargetDir  = if ($env:AI_TARGET_DIR) { $env:AI_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "offline-code-ai" }
+$TargetDir  = if ($env:AI_TARGET_DIR) { $env:AI_TARGET_DIR } else { Join-Path $env:LOCALAPPDATA "offline-cd" }
 
 $ModelName  = "qwen3-vl:8b"
 $OldModels  = @("qwen2.5-coder:7b", "qwen2.5-coder:7b-instruct-q3_K_M")
@@ -181,7 +181,7 @@ if (-not (Test-Path -LiteralPath $TargetDir)) {
 
 # 2. Instalacja skryptow aplikacji z repozytorium
 Write-Step "Instalacja skryptow konsolowych..."
-$AppFiles = @("chat.ps1", "ai.bat", "run.bat", "start-bg.bat", "stop.bat", "config.json")
+$AppFiles = @("chat.ps1", "ai.bat", "run.bat", "start-bg.bat", "stop.bat", "uninstall.bat", "uninstall.ps1", "config.json")
 $IsLocalSource = (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) -and (Test-Path (Join-Path $PSScriptRoot "chat.ps1"))
 
 if ($IsLocalSource) {
@@ -354,6 +354,7 @@ Write-Host "    ai `"pytanie`"        - szybka odpowiedz na jedno pytanie w kons
 Write-Host "    ai -Copy `"pytanie`"  - odpowiada i kopiuje kod prosto do schowka" -ForegroundColor Yellow
 Write-Host "    ai -Status          - sprawdza czy model jest zaladowany w RAM/VRAM" -ForegroundColor Yellow
 Write-Host "    ai -Stop            - wyladowuje model z pamieci RAM/VRAM" -ForegroundColor Yellow
+Write-Host "    uninstall           - calkowicie odinstalowuje program, Ollame i modele" -ForegroundColor DarkYellow
 Write-Host "  (W juz otwartym VS Code/PyCharm uruchom ponownie IDE lub otworz nowy terminal)" -ForegroundColor DarkGray
 Write-Host "==========================================================" -ForegroundColor Green
 
